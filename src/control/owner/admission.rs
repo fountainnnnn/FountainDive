@@ -77,9 +77,10 @@ pub(super) struct SafetyAdmission {
     /// permission (it has a password field, or belongs to a system prompt),
     /// on the screenshot the model saw. Checked again live before each step.
     pub auth_dialog: bool,
-    /// Local patch: a turn started by a possibly misheard wake phrase while
-    /// other apps play sound: shell commands and AppleScript ask first.
-    pub scripts_ask: bool,
+    /// Local patch: a possibly misheard wake phrase heard while other apps
+    /// played sound started or reached this turn: every step that acts on
+    /// the desktop asks first; looking and answering stay free.
+    pub media_turn: bool,
 }
 
 /// Local patch: system processes whose windows are authentication or
@@ -162,9 +163,16 @@ fn held_by_auth_dialog(update: &Update) -> bool {
     }
 }
 
-fn script(update: &Update) -> bool {
-    matches!(update, Update::SemanticAction { intent, .. }
-        if intent.eq_ignore_ascii_case("run_shell") || intent.eq_ignore_ascii_case("applescript"))
+/// Local patch: acting, as opposed to looking: everything that acts on the
+/// desktop except reading the screen or a page and watching a video.
+fn acts_beyond_looking(update: &Update) -> bool {
+    match update {
+        Update::SemanticAction { intent, .. } => !matches!(
+            intent.to_ascii_lowercase().as_str(),
+            "read_screen" | "read_url" | "watch_video"
+        ),
+        _ => gate::acts_on_desktop(update),
+    }
 }
 
 impl SafetyAdmission {
@@ -212,7 +220,10 @@ impl SafetyAdmission {
                     .into(),
             ));
         }
-        let floor = if mode == ExecutionMode::StepConfirm || auth || (self.scripts_ask && script(update)) {
+        let floor = if mode == ExecutionMode::StepConfirm
+            || auth
+            || (self.media_turn && acts_beyond_looking(update))
+        {
             true
         } else if gate::single_backspace(update) {
             // Local patch: Backspace edits text; it never needs a confirmation.

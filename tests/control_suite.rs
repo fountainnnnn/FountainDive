@@ -7721,3 +7721,100 @@ async fn every_desktop_input_is_refused_in_a_sign_in_dialog_on_overheard_speech(
         control.stop().await.unwrap();
     }
 }
+
+/// Local patch: a turn started by a possibly misheard wake phrase while other
+/// apps play sound asks before every step that acts on the desktop: opening
+/// an app, typing, clicking, each action-block step. Looking stays free.
+#[tokio::test]
+async fn every_desktop_step_asks_in_a_turn_started_by_a_possible_wake_during_media() {
+    use fountaindive::models::SpeechEvent::*;
+    let steps = [
+        semantic("launch_app", "Calendar"),
+        Update::Ready(Action::Text("hello".into())),
+        query_click("Today"),
+        Update::Block(
+            ActionBlock::new(vec![ActionBlockStep::PressKey { chord: vec!["Tab".into()] }]).unwrap(),
+        ),
+    ];
+    for step in steps {
+        let (recorder, control) = wake_listener_with(ControlConfig {
+            wake_enabled: true,
+            wake_words: vec!["Dive".into()],
+            action_block_enabled: true,
+            ..config()
+        })
+        .await;
+        let io = &recorder.io;
+        io.media(true, Duration::ZERO);
+        recorder
+            .recognition
+            .push(Ok(Final("Hey, Dot. Open the calendar please.".into())));
+        until_inputs(io, 2).await;
+        queue_brain_update(io, &control, step.clone()).await;
+        until_state(&control, SessionState::Reviewing).await;
+        assert!(io.applied.lock().unwrap().is_empty(), "{step:?}");
+        control.stop().await.unwrap();
+    }
+}
+
+/// Local patch: a request started on a partial transcript before other apps
+/// began playing sound is not released by a final that is a possibly
+/// misheard wake phrase during media: it is cancelled, and the words start a
+/// cautious turn whose steps ask. During media, such partials start nothing.
+#[tokio::test]
+async fn a_possible_wake_during_media_never_rides_on_partial_speculation() {
+    use fountaindive::models::SpeechEvent::*;
+    let (recorder, control) = wake_listener().await;
+    let io = &recorder.io;
+    push_partials(&recorder, &["Hey Dot open the calendar #pass", "Hey Dot open the calendar #pass"]).await;
+    until_brains(io, 1).await;
+    let held = io.brains.lock().unwrap()[0].0.clone();
+    io.media(true, Duration::ZERO);
+    recorder
+        .recognition
+        .push(Ok(Final("Hey Dot, open the calendar #pass.".into())));
+    timeout(Duration::from_secs(2), held.cancellation_token.cancelled())
+        .await
+        .expect("the held request was released");
+    until_brains(io, 2).await;
+    let heard = until_spoken(io, "calendar #pass.").await;
+    assert!(heard.starts_with(OVERHEARD), "{heard}");
+    queue_brain_update(io, &control, semantic("launch_app", "Calendar")).await;
+    until_state(&control, SessionState::Reviewing).await;
+    control.stop().await.unwrap();
+
+    // While media plays, the same partials start no request at all.
+    let (recorder, control) = wake_listener().await;
+    let io = &recorder.io;
+    io.media(true, Duration::ZERO);
+    push_partials(&recorder, &["Hey Dot open the calendar #pass", "Hey Dot open the calendar #pass"]).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(io.brains.lock().unwrap().is_empty());
+    control.stop().await.unwrap();
+}
+
+/// Local patch: a possibly misheard wake phrase during media delivered into a
+/// task the user started with the wake word: the steps already taken stand,
+/// and every desktop step after that delivery asks.
+#[tokio::test]
+async fn a_possible_wake_during_media_makes_later_steps_of_a_users_task_ask() {
+    use fountaindive::models::SpeechEvent::*;
+    let (recorder, control) = wake_listener().await;
+    let io = &recorder.io;
+    recorder
+        .recognition
+        .push(Ok(Final("Dive, write the report".into())));
+    until_inputs(io, 2).await;
+    brain_submit(io, &control, Update::Ready(Action::Text("first".into()))).await;
+    assert_eq!(io.applied.lock().unwrap().len(), 1, "the user's own step ran");
+    io.media(true, Duration::ZERO);
+    recorder
+        .recognition
+        .push(Ok(Final("Hey, Dot. Delete the second paragraph.".into())));
+    let heard = until_spoken(io, "Delete the second paragraph.").await;
+    assert!(heard.starts_with(OVERHEARD), "{heard}");
+    queue_brain_update(io, &control, Update::Ready(Action::Text("second".into()))).await;
+    until_state(&control, SessionState::Reviewing).await;
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+    control.stop().await.unwrap();
+}

@@ -84,6 +84,10 @@ pub(super) enum Trust {
     /// Local patch: no wake word while other apps play sound (or just did):
     /// presumed to be that sound, so it starts and steers nothing.
     MediaPlaying,
+    /// Local patch: a possibly misheard "Hey Dive" while other apps play
+    /// sound, which the filter did not drop. Treated as unsure, and the turn
+    /// it starts or reaches asks before every step that acts on the desktop.
+    MediaWake,
 }
 
 /// Local patch: labels for speech heard without the wake word. They tell
@@ -1463,15 +1467,12 @@ impl Owner {
         if trust == Trust::Addressed {
             self.room.clear();
         }
-        // A possibly misheard wake phrase during media: set on the turn the
-        // words end up in, below (starting a turn clears it first).
-        let media_wake = match self.media_wakes.iter().position(|words| words == &text) {
-            Some(at) => {
-                self.media_wakes.remove(at);
-                true
-            }
-            None => false,
-        };
+        // A possibly misheard wake phrase during media: the tag set when the
+        // words were first classified travels with them here, whichever path
+        // they took; it marks the turn they end up in, below (starting a
+        // turn clears it first).
+        let media_wake = trust == Trust::MediaWake;
+        let trust = if media_wake { Trust::Unsure } else { trust };
         self.user_turn = trust == Trust::Addressed
             || (trust == Trust::Likely
                 && !self.in_conversation()
@@ -1509,12 +1510,12 @@ impl Owner {
             tracing::warn!("A clear request replaces a turn started by unsure speech");
         } else if self.can_interject() {
             self.interject(framed);
-            self.scripts_ask |= media_wake;
+            self.media_turn |= media_wake;
             return;
         } else if self.turn_opening() {
             tracing::info!("Speech while a request is being prepared: it follows that request");
             self.queued_speech.push(framed);
-            self.scripts_ask |= media_wake;
+            self.media_turn |= media_wake;
             return;
         }
         // Local shortcuts run without the model only on speech that was
@@ -1536,7 +1537,7 @@ impl Owner {
         }
         self.unsure_next = false;
         self.filler_turn = !local && quiet && self.status.state == Running;
-        self.scripts_ask |= media_wake;
+        self.media_turn |= media_wake;
     }
 
     /// Local patch: the heard words shown while the pre-filter decides.
@@ -2621,12 +2622,14 @@ and what the user is doing now say] {text}",
                 if live && !self.owed.is_empty() {
                     let owed = std::mem::take(&mut self.owed);
                     let unsure = owed.iter().all(|words| cautious(words));
+                    let media = self.media_turn;
                     tracing::warn!("The turn ended without answering newer words: asking about them now");
                     self.unsure_next = unsure;
                     self.command(CommandOrigin::CommittedSpeech, owed.join("\n"), None)
                         .await;
                     self.unsure_next = false;
                     self.filler_turn = unsure && self.status.state == Running;
+                    self.media_turn |= media;
                     return;
                 }
                 if self.interjected && live {
@@ -3376,7 +3379,23 @@ impl Owner {
                     return;
                 }
                 self.speech.as_mut().unwrap().check = None;
-                if self.final_meets_draft(&command, named).await {
+                // Local patch: a possibly misheard wake phrase while other apps
+                // play sound is classified here, once. Its words never release
+                // a request started on a partial (or reuse a verdict on one):
+                // any such request is cancelled and the words take the
+                // media-wake path below.
+                let media_wake = !named
+                    && !self.interpreting
+                    && self.media_playing()
+                    && possible_wake(&text).is_some();
+                if media_wake {
+                    self.partial_verdict = None;
+                    self.draft_last = None;
+                    self.draft_requests = 0;
+                    if self.holding && !self.ahead_final {
+                        self.cancel_speculation().await;
+                    }
+                } else if self.final_meets_draft(&command, named).await {
                     return;
                 }
                 // Local patch: who is being addressed. With the wake word the
@@ -3404,16 +3423,16 @@ impl Owner {
                     });
                     let filter =
                         request_filter(command.clone(), self.filter_context(), self.in_conversation());
-                    if self.media_playing() {
+                    if media_wake {
                         // Local patch: with other apps playing sound, the
                         // Mac's own speakers are the likeliest source of a
-                        // "Hey X, …": whatever the filter thinks, the model
+                        // "Hey X, …": whatever the filter thinks (short of a
+                        // drop), the words carry the media-wake tag: the model
                         // gets the cautious label, nothing starts before the
-                        // verdict, and its shell commands and AppleScript ask.
-                        self.media_wakes.push(command.clone());
+                        // verdict, and every desktop step of the turn asks.
                         let cautious = Box::pin(async move {
                             let (text, trust) = filter.await;
-                            (text, if trust == Trust::Likely { Trust::Unsure } else { trust })
+                            (text, if trust == Trust::NotForDive { trust } else { Trust::MediaWake })
                         });
                         self.speech.as_mut().unwrap().screening.push_back(cautious);
                     } else {
