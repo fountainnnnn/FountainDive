@@ -93,7 +93,7 @@ Commands were played through the Mac's speakers into its microphone, with hum, m
 
 ## Test suite
 
-1,061 tests passed, 0 failed, 13 ignored (`cargo test`, final run).
+On 20 December the full suite ran 1,061 passed, 0 failed, 13 ignored. Later changes left a few failing tests on `main`; the [CI badge](https://github.com/fountainnnnn/FountainDive/actions/workflows/ci.yml) shows the current state.
 
 ## Reproduce it
 
