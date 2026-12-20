@@ -1,0 +1,107 @@
+name: Benchmark submission
+description: Report how FountainDive did on a task on your Mac.
+title: "[Benchmark]: "
+labels: ["benchmark"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Results from other Macs, other macOS versions and other models help us choose better defaults. Passes and failures are both useful. Existing results are in [docs/skydive-comparison.md](https://github.com/fountainnnnn/FountainDive/blob/main/docs/skydive-comparison.md).
+
+        Before you paste a log, read it and remove secrets and anything private that was on your screen. Never post your OpenRouter key.
+  - type: textarea
+    id: task
+    attributes:
+      label: Task
+      description: The task as you spoke or typed it, word for word.
+      placeholder: "Make a Numbers table from three text files on the desktop and add a SUM row."
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Brain model
+      description: The OpenRouter model ID, and any non-default setting such as `reasoning_effort` or `pacing`.
+      placeholder: "meta/muse-ember-1.1, reasoning low, pacing fast"
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and chip
+      placeholder: "macOS 15.2, Intel Core i7 (or Apple M1)"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: FountainDive version or commit
+      placeholder: "0.4.0 or a commit hash"
+    validations:
+      required: true
+  - type: dropdown
+    id: input-mode
+    attributes:
+      label: How you gave the task
+      options:
+        - Typed
+        - Voice, quiet room
+        - Voice, with background sound (TV, music or other voices)
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Result
+      options:
+        - Passed, and I checked the outcome
+        - Passed, but I did not check the details
+        - Partly done
+        - Failed
+        - Timed out or stopped
+    validations:
+      required: true
+  - type: textarea
+    id: result-detail
+    attributes:
+      label: How you checked the result, and what went wrong if it did
+    validations:
+      required: true
+  - type: input
+    id: time
+    attributes:
+      label: Total time
+      description: From the start of the task to the end.
+      placeholder: "4 m 51 s"
+    validations:
+      required: true
+  - type: input
+    id: actions
+    attributes:
+      label: Number of actions
+      description: Count from the log if you can. Write "unknown" if you cannot.
+      placeholder: "139"
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log excerpt
+      description: The relevant part of `~/Library/Logs/FountainDive.log`, with secrets and private screen content removed.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: How many times you ran it, other apps that were open, display setup, and anything that looked odd.
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I removed secrets and private information from the log.
+          required: true

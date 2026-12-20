@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and ideas (Discussions)
+    url: https://github.com/fountainnnnn/FountainDive/discussions
+    about: Ask how to use FountainDive, share a setup, or talk through an idea in Discussions (Q&A) before opening an issue.
+  - name: Report a security problem
+    url: https://github.com/fountainnnnn/FountainDive/security/advisories/new
+    about: Report vulnerabilities privately. Do not open a public issue for them. See SECURITY.md.

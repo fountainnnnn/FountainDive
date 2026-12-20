@@ -1,0 +1,63 @@
+name: Feature request
+description: Suggest a change or an addition.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before you file this, look at [ROADMAP.md](https://github.com/fountainnnnn/FountainDive/blob/main/ROADMAP.md) and [docs/known-limitations.md](https://github.com/fountainnnnn/FountainDive/blob/main/docs/known-limitations.md). Many gaps are already listed there, and a comment on the existing item is more useful than a duplicate.
+
+        If you are not sure the idea is a good fit, start in [Discussions](https://github.com/fountainnnnn/FountainDive/discussions).
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What do you want to do that you cannot do now, or can only do awkwardly? Describe a real situation.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like to happen
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
+      description: Other ways to solve it, including workarounds you use today.
+    validations:
+      required: false
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Voice and speech
+        - On-screen pill, drawings or cursor
+        - Safety and confirmations
+        - Models and configuration
+        - Installer and app
+        - CLI, TUI or MCP
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: skydive
+    attributes:
+      label: Is this a gap compared with OpenAI Skydive?
+      options:
+        - "Yes"
+        - "No"
+        - "Not sure"
+    validations:
+      required: true
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contribution
+      options:
+        - label: I would be willing to work on this and open a pull request.
+          required: false

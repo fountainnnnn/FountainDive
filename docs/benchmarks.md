@@ -1,77 +1,103 @@
-# Benchmarks and Verified Platform Boundaries
+# Benchmarks
 
-These measurements cover the desktop-control engine underneath FountainDive (capture, input, takeover and local models) across Linux, macOS and Windows, December 2026. For results on real tasks with the default OpenRouter models, see [skydive-comparison.md](skydive-comparison.md). Known limitations and unverified paths are listed directly alongside passing numbers.
+What FountainDive achieved on a real Mac, with the failures included. Every number here was checked against the raw run logs. The scripts are in [`eval/`](../eval/README.md), so you can rerun them on your own Mac.
 
-## Release binary sizes
+**Setup.** FountainDive's installed app on one Apple Silicon Mac, 20 December 2026. Brain: `meta/muse-ember-1.1` on OpenRouter with low reasoning effort. Commands were typed with `dive` unless marked as spoken. A task counts as passed only when the tester checked the end state (the file, the note, the drawing). The model saying "done" was not counted as evidence.
 
-| Platform | Target / Features | Size |
+> Measurements of the underlying desktop engine (capture speed, takeover latency, local worker models on Linux and Windows) are in [engine-benchmarks.md](engine-benchmarks.md).
+
+## Speed and cost
+
+| Measure | Result | What it includes |
 | --- | --- | --- |
-| **Linux x86_64** | `x86_64-unknown-linux-gnu` (`--features wayland` + TUI + Daemon + 6 locales) | **18,953,976 B (`18.1 MiB`)** |
-| **macOS Apple Silicon** | `aarch64-apple-darwin` | **14,055,040 B (`13.4 MiB`)** |
-| **Windows x64** | `x86_64-pc-windows-gnu` (cross-compiled release verification) | **15,561,216 B (`14.8 MiB`)** |
+| Model decision | **about 1.5 s** median (2,078 calls) | Time from sending the screenshot to the model's reply starting |
+| Per action, end to end | **about 2.6 s** (1,427 actions, range 1.8 to 3.6 s per task) | Model call, screen capture, the action itself and waiting for the screen to settle |
+| Cost per model call | **about $0.0001** (screening test, one screenshot, no history) | OpenRouter's reported `usage.cost` |
+| Cost per step in a long task | **about $0.0004** (15-minute drawing task, 287 steps, about $0.11) | Estimated from tokens and rates, because history grows during a task |
 
-## Linux X11 (`i9-14900KF + RTX 4090`, Ubuntu Kylin 22.04)
+Several actions can be sent in one decision, so a step can cover more than one click or keystroke.
 
-| Measurement | Condition | Result |
-| --- | --- | --- |
-| `1920x1080` screen capture (`MIT-SHM`) | Live X11 desktop (`n = 20`) | **5.74 ms p50** / `8.71 ms p95` |
-| OS window-focus check (`FocusChanged`) | Active X11 display (`n = 19`) | **2.3 us p50** (`0.0023 ms`) |
-| Isolated `os_gui_20` loop | `1280x720` Xvfb (`n = 20`) | **49.32 ms p50** / `78.09 ms p95` |
-| Real Chrome + Excalidraw `Stop` ack | `1440x900`, `284` frames | **10.74 ms** (`Cancel` ack: **15.89 ms**) |
-| `SteelmanLabs/Dexter-1-0.8B` (`engine/dexter`) | RTX 4090 (`3,082 MiB` VRAM) | Cold **40.97 ms** -> paired-cache **24.83 ms** (`-39.4%`) |
-| `omlab/VLX-Decide-1.0-2B` (`engine/vlx`) | RTX 4090 (`5,700 MiB` VRAM) | **403.71 ms p50** (`12/12` verdict checks) |
-| `deepseek-chat` (fast / low reasoning) | API session (`n = 5`) | **1,358.83 ms p50** / **1,489.22 ms p50** TTFT |
-| `models/gemini-4-live` | Live bidirectional WebSocket | Text setup `1,622.71 ms`, first audio `2,426.12 ms` |
-| TUI PTY matrix | 6 locales x 4 views x 3 sizes (`120x32`, `80x24`, `60x24`) | **72/72** distinct renders |
-| Qwen DashScope typed turn fix | Real Chrome target via local protocol peer | **1.146 s** (`SAVE: 0 -> 1`) |
+## Desktop task suite
 
-## Linux Native Wayland (compiled into Linux releases via `--features wayland`)
+Twelve tasks modelled on Skydive's public demos. **Every task passed at least once**, but not in a single run: this took six rounds overnight while the build was being fixed. Round 1 passed 6 of 12. T9 and T10 needed five attempts each. The suite was not rerun after the final evening changes.
 
-| Compositor | Capture / UI verified | Median capture | Honest boundary |
+Times are wall clock as the harness measures them, so each includes a 25 to 35 s idle tail after the last action (T4's 40 s was about 7 s of activity).
+
+| Task | What it does | Time | Actions |
 | --- | --- | --- | --- |
-| **KDE Plasma (KWin)** | `ScreenShot2` + `wlr-layer-shell` Pill/Popover + 6 locales + `StatusNotifierWatcher` tray (`fountaindive register`) | **21.24 ms** (`n = 6`, virtual KWin) | Trusted `Confirm`/ACP cards refuse (`Unavailable`) without hardware input provenance |
-| **Sway** | `wlr-layer-shell` HUD + live resize & HiDPI scale `1.0 -> 1.5 -> 1.0` | Verified | Same hardware-origin boundary on trusted confirmation |
-| **GNOME Shell** | `xdg-desktop-portal` ScreenCast capture + structured `doctor`/`self-check` JSON | **266.5 ms** (`n = 6`, nested) | No `wlr-layer-shell` overlay support on GNOME |
-| **Hyprland** | Headless nested test attempted under llvmpipe | Not verified in container | Container hit KMS dumb-buffer/GLES errors; real-GPU reports welcome |
+| T1 | Research city populations on Wikipedia, save them to a text file | 7 m 12 s | 118 |
+| T2 | Create 3 files, then rename each by its contents | 5 m 33 s | 130 |
+| T3 | Point at TextEdit's Find feature without clicking | 60 s | 10 |
+| T4 | Make a Notes checklist and tick item 2 | 40 s | 4 |
+| T5 | 3 text files and a Numbers table with a SUM, saved | 4 m 51 s | 139 |
+| T6 | Keynote chart, with a change of mind mid-task | 6 m 1 s | 91 |
+| T7 | Build a Shortcuts shortcut: Text → Change Case | 2 m 11 s | 31 |
+| T8 | Wikipedia → Calculator → Numbers table and a report | 13 m | 289 |
+| T9 | Draw a house from shapes in Freeform | 18 m 18 s | 433 |
+| T10 | Draw a freehand smiley (Freeform has no pen, so it used Excalidraw) | 2 m 22 s | 57 |
+| T11 | CapCut: split a clip at 3 s and add a text overlay | 2 m 11 s | 47 |
+| T12 | Excalidraw flowchart Listen → Think → Act | 1 m 20 s | 22 |
 
-## macOS Apple Silicon (bare-metal Apple M4, macOS 27.3, 4K `3840x2160` 2x Retina)
+**Failures along the way**
+- Round 1: T1 was paused by a stray click (the macOS app switcher posts a mouse event that looked like the user taking over; fixed). T2 was lost when the engine exited. T8, T9, T10 and T11 timed out at 15 minutes.
+- Round 2: T8, T9, T10 and T2 failed again. Round 3: T10 failed, and T9 hit the 30-minute limit.
+- Switching to a stronger model (Claude Haiku) after repeated failures made T9 and T10 worse: it gave up within minutes. That escalation is now off by default.
+- T2 left one stray file behind. T8 corrected its own sum once.
 
-- **Test suites**: `250/250` core/native tests (`--lib`, `native_macos_suite`, `authority_suite`, `host_suite`, `tui_suite`, `sensory_fluidity_suite`, 6 ignored) + `113/113` post-fix cross-platform suite (`daemon_suite`, `host_suite`, `memory_suite`, `native_macos_suite`, `qwen_suite`, `realtime_suite`, `verify_suite`).
-- **Capture & chrome**: `ScreenCaptureKit` with verified HUD exclusion on black/white backgrounds, monochrome `NSStatusBar` template icon (left-click Quick Controls, right-click `NSMenu`), AppKit `visibleFrame` safe-area layout.
-- **Hardware-event relinquishment** (`n = 10` trials each, `CLOCK_MONOTONIC_RAW`):
-  - `drag`: **10.63 ms p50** (max `13.09 ms`)
-  - `modifier`: **6.04 ms p50** (max `6.28 ms`)
-  - `wait`: **6.51 ms p50** (max `6.81 ms`)
-  - `confirm`: **5.69 ms p50** (max `8.03 ms`)
-  - `motor`: **5.57 ms p50** (max `8.19 ms`)
-- **Calm `300 ms` pre-click guard**: `2 px` pointer drift still clicks; `3 px` drift cancels cleanly (`Err(Cancelled)`).
+## Unseen tasks with a TV on
 
-## Windows 10/11 (`1920x1080`, `96` and `144` DPI)
+Eight typed tasks the prompts were never tuned for: files, a mid-task correction in TextEdit, drawing, advice without changes, battery level, Calculator, largest download, and a web lookup into a note. A TV was audible in the room. One run each.
 
-- **Test suites**: `54/54` passed (`native_win32_suite` 9, `lib win32` 16, `authority_suite` 10, `host_suite` 8, `tui_suite` 11).
-- **Desktop & IPC**: Layered HUD (`Pill`, `Popover`, `Confirm`, `ACP`) verified on black and white backgrounds at `100%` and `150%` DPI without taskbar overlap; `TaskbarCreated` tray recovery after Explorer restart; UTF-8/CJK typing verified via clipboard; `dry_run` verified zero side effects; current-SID Named Pipe IPC (`DACL` locked).
-- **TUI daemon start**: Starting the daemon from `fountaindive ui` reaches `Ready` at **~872 ms** and exits cleanly (`q` closes UI window within `68 ms`, leaving zero blank console windows).
-- **Known limitation**: Simultaneous mixed-DPI multi-monitor verification is still pending.
+| Brain | Passed | Total time |
+| --- | --- | --- |
+| `meta/muse-ember-1.1` (default) | **8 of 8** | 143 s (median about 14 s a task) |
+| `google/gemini-3.8-flash` | 6 of 8 | 297 s |
 
-## Decider model comparison (RTX 4090, 46-case fixture suite)
+Both Gemini failures hit the 90 s per-task limit. On the six tasks both passed, Ember took 98 s and Gemini 116 s.
 
-Suite covers addressability (16 text), risk escalation (12 text), frame verification (10 vision), and 4-way candidate reranking (8 vision).
+## Model screening
 
-| Model | License | Peak VRAM | 46-case correct | Text p50 | Vision p50 |
-| --- | --- | --- | --- | --- | --- |
-| `LiquidAI/d1-2B` | Conditional (`lfm1.0`) | `5,934 MiB` | **41/46** | `9.5 ms` | `111.3 ms` |
-| `StrandsAgents/strands-decider-E2B` | `Apache-2.0` | `9,950 MiB` | **40/46** | `48.7 ms` | `135.0 ms` |
-| `omlab/VLX-Decide-1.0-2B` | Conditional (`OmAI v1.0`) | `5,150 MiB` | **38/46** | `36.6 ms` | `171.7 ms` |
-| OpenCode SystemOne hosted text routes | Hosted | Off GPU | **28/28 text** | `368–386 ms` warm | **Rejected image payloads** (text-only) |
+29 OpenRouter models with vision and tool use. Each got 9 tasks on 6 real screenshots (click a search box, open a file, tick a checklist item, start a note, press a Calculator key, pick a pen tool, drag an object, translate a sentence). Only the first action was scored. The top seven ran three times.
 
-## Uncovered environments and community feedback
+| Model | Correct (27 calls) | Median per call | Mean cost per call |
+| --- | --- | --- | --- |
+| google/gemini-3.8-flash | 100% | 4.3 s | $0.0022 |
+| thinkingmachines/inkling-2-small | 96% | 1.9 s | $0.00065 |
+| openai/gpt-6-luna | 93% | 1.3 s | $0.00016 |
+| qwen/qwen3.7-flash | 93% | 3.2 s | $0.0001 |
+| meta/muse-ember-1.1 | 85% | 1.5 s | $0.000076 |
 
-Four operating systems and multiple compositors exceed what a small set of test machines covers. Current gaps include:
+Ember's four misses were all coordinates given in pixels instead of fractions of the screen. API errors counted as misses, which hurt eight of the other models.
 
-- Wayland compositors that do not expose physical input origin (`Confirm` and ACP cards return `Unavailable`).
-- GNOME lacking `wlr-layer-shell`, and Hyprland testing on physical GPUs.
-- Windows simultaneous mixed-DPI multi-monitor setups and multi-channel laptop microphones.
-- Hosted SystemOne endpoints rejecting image payloads in tested wire formats.
-- Physical USB HID latency measurements on macOS and Windows (automated suites used injected OS events where noted).
+**Why Ember is the default despite ranking fifth.** On live tasks it was the fastest and kept going where others stopped. Translation took 72 s (Inkling 81 s, Luna 192 s), and a Freeform drag took 51 to 71 s (Inkling 71 s, Luna 101 s). Luna and Inkling both timed out on the Notes checklist. A live video model (Gemini 3.8 Live) was neither faster nor more accurate, and it failed the file task.
 
-Issues and PRs with `fountaindive doctor --json` output are welcome.
+## Speech recognition
+
+Ten short test sentences, scored by word error rate.
+
+| Engine | With background chatter | Muffled, quiet audio |
+| --- | --- | --- |
+| whisper large-v3-turbo, local (default) | **0%** | 32% |
+| whisper small, local | 4% | 62% |
+| whisper large-v3-turbo, hosted | 13% | 58% |
+
+That is a small sample (68 words), so read it as a ranking rather than precise rates. Local transcription took 0.5 to 0.9 s per sentence.
+
+## Spoken commands in a noisy room
+
+Commands were played through the Mac's speakers into its microphone, with hum, music or background voices. The last two runs passed **6 of 9** and **2 of 4**. The same command sometimes passed in one run and failed in the other.
+
+- **Passed:** make a folder, open Calculator then a spoken correction to Clock, create a text file over hum, open Wikipedia over music, "Open Notes" with a spoken follow-up, Tokyo time over two background voices.
+- **Failed:** arithmetic spoken at the same volume as two other voices, and a screen question over loud music.
+- **Chatter only:** it correctly did nothing in 5 of 5.
+
+## Test suite
+
+1,061 tests passed, 0 failed, 13 ignored (`cargo test`, final run).
+
+## Reproduce it
+
+- [`eval/bench.py`](../eval/bench.py) screens models on your own screenshots (paid OpenRouter calls; about $0.00006 to $0.0025 each).
+- [`eval/suite.sh`](../eval/suite.sh) runs the task suite through the installed app and reports wall time, active time and actions.
+
+See [eval/README.md](../eval/README.md). Results from other Macs and models are welcome through the [benchmark submission form](https://github.com/fountainnnnn/FountainDive/issues/new?template=benchmark_submission.yml).

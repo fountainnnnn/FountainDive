@@ -1,0 +1,104 @@
+name: Bug report
+description: Something in FountainDive does not work as documented.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Please search existing issues first, and check [docs/known-limitations.md](https://github.com/fountainnnnn/FountainDive/blob/main/docs/known-limitations.md).
+
+        For a security problem (prompt injection, confirmation bypass, key exposure), do not use this form. Use the Security tab and choose "Report a vulnerability".
+
+        Logs and screenshots can show what was on your screen. Read them and remove anything private before you post. Never post your OpenRouter key.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What did you say or type, and what did FountainDive do?
+      placeholder: 'I said "Hey Dive, open Notes and make a Groceries checklist". It opened Notes and then stopped after the title.'
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The exact command, spoken or typed, and the state of your Mac before it (which apps were open).
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: FountainDive version or commit
+      description: Run `fountaindive --version`, or `git rev-parse --short HEAD` in your checkout.
+      placeholder: "0.4.0 or a commit hash"
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and chip
+      placeholder: "macOS 14.5, Apple M2"
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Brain model
+      description: The model in use. The default is `meta/muse-ember-1.1`.
+      placeholder: "meta/muse-ember-1.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: input-mode
+    attributes:
+      label: How you gave the command
+      options:
+        - Voice
+        - Typed (pill or dive command)
+        - Both
+        - Through MCP from a coding agent
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How you installed it
+      options:
+        - macos/install.sh
+        - Built from source and run directly
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `fountaindive doctor --json`
+      description: Paste it as is. It reports permissions and setup, and does not include your key.
+      render: json
+    validations:
+      required: false
+  - type: textarea
+    id: log
+    attributes:
+      label: Log excerpt
+      description: The relevant lines from `~/Library/Logs/FountainDive.log`, with secrets and private screen content removed.
+      render: text
+    validations:
+      required: false
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: Other displays, a TV or music playing, changed settings in `fountaindive.toml`, and so on.
+    validations:
+      required: false

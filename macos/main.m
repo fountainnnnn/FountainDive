@@ -1,7 +1,7 @@
 // FountainDive Dock launcher. A fixed compiled binary, so macOS privacy
 // approvals (Input Monitoring, Accessibility, Screen Recording, Microphone)
 // match it and survive rebuilds of the engine. It stays the parent of the
-// engine, which inherits its approvals, and runs ~/.config/fountaindive/launch.sh.
+// engine, which inherits its approvals, and runs launch.sh.
 #import <Cocoa/Cocoa.h>
 #import <ApplicationServices/ApplicationServices.h>
 #include <spawn.h>
@@ -20,7 +20,10 @@ static pid_t child = 0;
     if (!CGPreflightScreenCaptureAccess()) CGRequestScreenCaptureAccess();
     NSDictionary *opts = @{(__bridge id)kAXTrustedCheckOptionPrompt: @YES};
     AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
-    NSString *script = [NSHomeDirectory() stringByAppendingPathComponent:@".config/fountaindive/launch.sh"];
+    // A self-contained app (DMG, Homebrew) carries its own launch.sh;
+    // an app built by macos/install.sh runs the one in ~/.config/fountaindive.
+    NSString *script = [[NSBundle mainBundle] pathForResource:@"launch" ofType:@"sh"];
+    if (!script) script = [NSHomeDirectory() stringByAppendingPathComponent:@".config/fountaindive/launch.sh"];
     char *argv[] = {"/bin/bash", (char *)script.fileSystemRepresentation, NULL};
     posix_spawnattr_t attr; posix_spawnattr_init(&attr);
     posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP); posix_spawnattr_setpgroup(&attr, 0);

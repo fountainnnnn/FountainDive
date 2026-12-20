@@ -42,6 +42,15 @@ Steelman-Labs/dexter
 https://github.com/Steelman-Labs/dexter
 Visual motor observations and timed pointer actions. Apache-2.0.
 
+Bundled programs
+----------------
+whisper.cpp v1.9.6 (whisper-server, built statically with ggml)
+Copyright (c) 2023-2026 The ggml authors
+https://github.com/ggml-org/whisper.cpp
+Local speech recognition, shipped inside FountainDive.app. MIT.
+The speech model (OpenAI Whisper large-v3-turbo, MIT) is downloaded on first
+launch and is not part of this repository or the app.
+
 Rust dependencies
 -----------------
 tiny-skia 0.12.0
@@ -101,6 +110,7 @@ Wayland layer-shell protocol definition in protocols/wlr-layer-shell-unstable-v1
 
 License texts
 -------------
+THIRD_PARTY_LICENSES/whisper.cpp-MIT.txt applies to the bundled whisper-server.
 THIRD_PARTY_LICENSES/DeskDive-MIT.txt applies to the DeskDive code FountainDive builds on.
 THIRD_PARTY_LICENSES/Apache-2.0.txt applies to opendyv, open-skydive,
 OPENDIVE, Steelman-Labs/dexter, self_cell and r-efi as indicated above.

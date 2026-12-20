@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and publish (e.g. v0.5.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-15
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build universal app, DMG and CLI archive
+        run: macos/build-app.sh --universal
+      - name: Check the bundle
+        run: |
+          codesign --verify --strict dist/FountainDive.app
+          lipo -info dist/FountainDive.app/Contents/Resources/bin/fountaindive
+          lipo -info dist/FountainDive.app/Contents/Resources/bin/whisper-server
+          dist/FountainDive.app/Contents/Resources/bin/fountaindive --version
+          cat dist/SHA256SUMS
+      - name: Release notes
+        run: |
+          version="${TAG#v}"
+          awk -v v="$version" '$0 ~ "^## \\[?"v"\\]?" {on=1; next} /^## / && on {exit} on' CHANGELOG.md > notes.md
+          cat >> notes.md <<'NOTES'
+
+          ### Install
+          - **One line:** `curl -fsSL https://raw.githubusercontent.com/fountainnnnn/FountainDive/main/install.sh | sh` (checks the SHA-256 before installing)
+          - **Homebrew:** `brew install --cask fountainnnnn/tap/fountaindive`
+          - **DMG:** download `FountainDive-macOS.dmg` below. The app is signed ad hoc, not notarised: on first open, right-click it and choose Open, or allow it in System Settings → Privacy & Security.
+
+          Verify a download: `shasum -a 256 -c SHA256SUMS`
+          NOTES
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/FountainDive-macOS.dmg dist/fountaindive-cli-macOS.tar.gz dist/SHA256SUMS --clobber
+          else
+            gh release create "$TAG" dist/FountainDive-macOS.dmg dist/fountaindive-cli-macOS.tar.gz dist/SHA256SUMS \
+              --title "FountainDive $TAG" --notes-file notes.md
+          fi

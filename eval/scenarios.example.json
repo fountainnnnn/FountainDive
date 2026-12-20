@@ -1,0 +1,28 @@
+{
+  "_comment": "Template. Capture your own full-screen screenshots into shots/ and set each box to the target control as fractions of the image (x0, y0, x1, y1), where x = pixel_x / image_width and y = pixel_y / image_height. The ids and asks mirror the nine scenarios we used; change them freely.",
+  "scenarios": [
+    {"id": "browser_search", "image": "shots/browser.png", "ask": "Click the search box.",
+     "check": {"type": "click", "box": [0.00, 0.00, 0.00, 0.00]}},
+    {"id": "browser_link", "image": "shots/browser.png", "ask": "Open the page's history link.",
+     "check": {"type": "click", "box": [0.00, 0.00, 0.00, 0.00]}},
+    {"id": "browser_translate", "image": "shots/browser.png", "ask": "Translate the first sentence of the article body into English. Answer with the reply tool.",
+     "check": {"type": "reply", "contains_all": ["WORD-YOU-EXPECT"]}},
+    {"id": "files_open", "image": "shots/files.png", "ask": "Open the file named in the window.",
+     "check": {"type": "click", "box": [0.00, 0.00, 0.00, 0.00], "min_count": 2}},
+    {"id": "notes_tick", "image": "shots/notes.png", "ask": "Tick the third checklist item.",
+     "check": {"type": "click", "box": [0.00, 0.00, 0.00, 0.00]}},
+    {"id": "notes_new", "image": "shots/notes.png", "ask": "Make a new note.",
+     "check": {"type": "any", "of": [
+       {"type": "key", "chord": ["cmd", "n"]},
+       {"type": "click", "box": [0.00, 0.00, 0.00, 0.00]}]}},
+    {"id": "calc_digit", "image": "shots/calculator.png", "ask": "Enter the digit 7 in Calculator.",
+     "check": {"type": "any", "of": [
+       {"type": "key", "chord": ["7"]},
+       {"type": "type_text", "text": "7"},
+       {"type": "click", "box": [0.00, 0.00, 0.00, 0.00]}]}},
+    {"id": "draw_pen", "image": "shots/drawing-app.png", "ask": "Choose the freehand pen (draw) tool.",
+     "check": {"type": "click", "box": [0.00, 0.00, 0.00, 0.00]}},
+    {"id": "board_drag", "image": "shots/board.png", "ask": "Drag the blue square to the right half of the board.",
+     "check": {"type": "drag", "from_box": [0.00, 0.00, 0.00, 0.00], "to_min_x": 0.55, "accept_select_click": true}}
+  ]
+}

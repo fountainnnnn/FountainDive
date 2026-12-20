@@ -1,0 +1,19 @@
+{
+  "tasks": {
+    "T1": "Open Safari or Brave. Open the English Wikipedia pages for Tokyo, Delhi and Shanghai in three tabs. In TextEdit, make a new plain-text document with three lines, one per city, each giving its country and the population figure shown in that page's infobox. Save it as cities.txt in a new folder called FountainDiveTest on the Desktop.",
+    "T2": "In the FountainDiveTest folder on the Desktop, use TextEdit to create three plain-text files named a.txt, b.txt and c.txt. Their contents are 'apple pie recipe', 'tax receipt 2024' and 'holiday packing list'. Then use Finder to rename each file to match its contents, with no spaces: apple-pie-recipe.txt, tax-receipt-2024.txt and holiday-packing-list.txt. Do not delete anything.",
+    "T3": "Open TextEdit. Show me where I turn on 'Find' for the open document. Point at the control and tell me the menu path. Do not click or change anything.",
+    "T4": "Open Notes. Create a new note titled 'FountainDive checklist' with a checklist of exactly three items: 'water plants', 'call plumber', 'buy stamps'. Tick the second item.",
+    "T5": "In the FountainDiveTest folder on the Desktop, use TextEdit to create jan.txt, feb.txt and mar.txt containing the numbers 120, 95 and 140. Open Numbers and make a new sheet with a table of month and amount, plus a Total row that uses a sum formula. Save it as totals.numbers in FountainDiveTest.",
+    "T6": "In Keynote, make a new presentation with one slide containing a column chart with three values: A=3, B=5, C=2. Change it to a bar chart and move the legend below the chart. While you are working, I will tell you: put the legend on the right instead.",
+    "T7": "Open Shortcuts and make a new shortcut called 'FountainDive Hello' with two actions: 'Text' containing 'hello', and 'Change Case' set to UPPERCASE on that text. Do not run it and do not add it to the menu bar or share it.",
+    "T8": "Open Safari or Brave and go to wikipedia.org. Look up the population figure shown in each city's infobox of Paris, Berlin and Madrid. Use Calculator to add them. In Numbers, make a three-row table of city and population, then save it as cities.numbers in a new folder called FountainDiveTest on the Desktop. Then, in TextEdit, write a plain-text file report.txt in the same folder, stating the three populations and the total. Do not send or share anything.",
+    "T9": "Open Freeform and make a new board. Draw a simple house with the shape tools: a square for the walls, a triangle roof on top of it, a small rectangle door, and a circle sun in the top right coloured yellow. Add a text box under the house that says FountainDive was here.",
+    "T10": "In Freeform, on a new board, use the pen drawing tool to draw a smiley face by hand: a big circle, two dots for eyes and a curved smile. Draw it with strokes, not shapes.",
+    "T11": "Open CapCut and start a new project. Import any short video file from the Downloads folder (put one there first) and put it on the timeline. Split the clip at 3 seconds and remove the part after the split from the timeline. Add a text overlay that says FountainDive in big white letters, and add any filter or effect to the clip. Do not export and do not delete any files.",
+    "T12": "Open Brave and go to excalidraw.com. Draw a flowchart of three boxes labelled Listen, Think and Act, left to right, connected by arrows from Listen to Think and from Think to Act."
+  },
+  "followups": {
+    "T6": {"after_seconds": 40, "text": "Put the legend on the right instead."}
+  }
+}
