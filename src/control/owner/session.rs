@@ -522,7 +522,8 @@ never start over or redo steps that are already done.",
                 Completion::Admitted(mut reply, _, _)
                 | Completion::Proposed(mut reply, _)
                 | Completion::Submitted(mut reply, None, ..)
-                | Completion::Annotated(mut reply, _, _) => {
+                | Completion::Annotated(mut reply, _, _)
+                | Completion::Fed(mut reply, _) => {
                     // A withdrawn call must never receive tool feedback.
                     reply.tool = None;
                     self.finish_step(reply, None, Err(interrupted));
@@ -786,6 +787,12 @@ impl Step {
             Update::Ready(Action::Text(_)) => A::Text,
             Update::Ready(Action::Wait(_)) => A::Wait,
             Update::Ready(Action::Inspect { .. }) => A::Inspect,
+            // Local patch: element steps show in the history as what they do.
+            Update::Ready(Action::Element { action, .. }) => match action {
+                super::ElementVerb::Focus => A::Focus,
+                super::ElementVerb::SetValue => A::Text,
+                _ => A::Click,
+            },
             Update::SemanticAction { intent, .. } => match intent.to_ascii_lowercase().as_str() {
                 "open_url" | "launch_app" => A::Launch,
                 "focus_window" => A::Focus,

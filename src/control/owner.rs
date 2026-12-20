@@ -52,6 +52,9 @@ enum Completion {
         Result<ResultMsg, ControlError>,
     ),
     Observed(Reply<Observation>, Result<Observation, ControlError>),
+    /// Local patch: streamed dispatch. The next step (or the end) of a block
+    /// the model is still writing.
+    Fed(Destination, Result<super::feed::Fed, ControlError>),
     Annotated(
         Destination,
         Result<Vec<OverlayShape>, ControlError>,
@@ -117,6 +120,8 @@ pub(super) struct Owner {
     decider_calls_saved: u64,
     bytes_avoided: u64,
     block: Option<block::BlockRun>,
+    /// Local patch: the background capture stream, when switched on.
+    capture_stream: Option<Arc<super::stream::CaptureStream>>,
     repeats: gate::RepeatGuard,
     /// Local patch: why the repeat guard refused the last refused step.
     repeat_reason: &'static str,
@@ -312,6 +317,13 @@ impl Owner {
             last: None,
             client_observation: None,
             capture_request: config.capture.clone(),
+            capture_stream: (config.capture_stream && desktop.capabilities().capture).then(|| {
+                super::stream::CaptureStream::start(
+                    desktop.clone(),
+                    overlay.clone(),
+                    config.capture.clone(),
+                )
+            }),
             config,
             desktop,
             overlay,
@@ -450,6 +462,7 @@ impl Owner {
             // the idle check and registration of the receiver wakeup.
             let feedback_wakeup = self.dialogue.as_ref().and_then(Dialogue::feedback_wakeup);
             let draining_audio = self.finish_if_idle().await;
+            self.pace_capture_stream();
             if state != self.status.state {
                 state = self.status.state;
                 let _ = self.events.send(SessionEvent::State(state));
@@ -1427,6 +1440,17 @@ impl Owner {
             Completion::Observed(reply, result) => {
                 let _ = reply.send(result);
             }
+            Completion::Fed(reply, fed) => {
+                let Some(mut run) = self.block.take() else {
+                    self.respond(reply, Ok(self.nack("The action block ended")));
+                    return;
+                };
+                let fed = fed.unwrap_or_else(|error| {
+                    super::feed::Fed::Closed(super::feed::Close::Cut(error.to_string()))
+                });
+                let flow = run.fed(fed, self.status.state);
+                self.continue_block(run, flow, reply);
+            }
             Completion::Annotated(reply, result, receipt) => {
                 let result = result.map(|shapes| {
                     self.shapes = shapes;
@@ -1499,6 +1523,9 @@ impl Owner {
             settle: None,
             settled: None,
             effect: None,
+            // Local patch: realtime brains watch video and get no lists.
+            elements: !self.models.capabilities.brain_video && super::element::enabled(),
+            stream: self.capture_stream.clone(),
         }
     }
 
@@ -1681,7 +1708,12 @@ impl Owner {
             let block_obs = envelope
                 .observation_id
                 .or_else(|| self.local_observation_id());
-            let (run, first) = block::BlockRun::start(block, block_obs);
+            // Local patch: a block the model is still writing comes with a
+            // feed for its remaining steps.
+            let feed = (reply.tool.is_some() && reply.caller.is_none())
+                .then(|| super::feed::take(&envelope.session_id, &envelope.command_id))
+                .flatten();
+            let (run, first) = block::BlockRun::start(block, block_obs, feed);
             self.block = Some(run);
             first
         } else {
@@ -1713,8 +1745,7 @@ impl Owner {
             }
             match run.advance(result, self.status.state) {
                 std::ops::ControlFlow::Continue(next) => {
-                    self.block = Some(run);
-                    self.admit(next, reply);
+                    self.continue_block(run, std::ops::ControlFlow::Continue(next), reply);
                     return;
                 }
                 std::ops::ControlFlow::Break(message) => {
@@ -1727,6 +1758,54 @@ impl Owner {
             self.finish_review(approval, Some(reply), result);
         } else {
             self.respond(reply, result);
+        }
+    }
+
+    /// Local patch: the capture stream runs while an action is in flight in
+    /// a running task, and while the user speaks with no model request out;
+    /// otherwise it pauses (no captures at all).
+    fn pace_capture_stream(&self) {
+        let Some(stream) = &self.capture_stream else {
+            return;
+        };
+        let acting = self.status.state == Running
+            && self.job.is_some()
+            && self.active_command.is_some();
+        let speaking = self.hearing
+            && matches!(self.status.state, Ready | Listening)
+            && self.dialogue.as_ref().is_none_or(|brain| brain.dormant);
+        stream.set_active(acting || speaking);
+    }
+
+    /// Local patch: run a block's next step, or (streamed dispatch) wait for
+    /// the model to finish writing it, or report the block's outcome.
+    fn continue_block(
+        &mut self,
+        run: block::BlockRun,
+        flow: std::ops::ControlFlow<ResultMsg, Option<Update>>,
+        reply: Destination,
+    ) {
+        match flow {
+            std::ops::ControlFlow::Continue(Some(next)) => {
+                self.block = Some(run);
+                self.admit(next, reply);
+            }
+            std::ops::ControlFlow::Continue(None) => {
+                let feed = run.feed().expect("only a streamed block waits");
+                self.block = Some(run);
+                let work = self.work_for(&reply);
+                self.job = Some(Box::pin(async move {
+                    let fed = work
+                        .wait(async { Ok::<_, ControlError>(feed.next().await) })
+                        .await;
+                    (work, Completion::Fed(reply, fed))
+                }));
+            }
+            std::ops::ControlFlow::Break(message) => {
+                let result = Ok(message);
+                self.flush_dry_run_steps(&result);
+                self.respond(reply, result);
+            }
         }
     }
 
@@ -1767,6 +1846,13 @@ impl Owner {
             return;
         }
         ControlValidation::normalize(&mut update);
+        // Local patch: an element number means the element in the list the
+        // model saw; the gate below judges that element's own label.
+        let shown = self.dialogue.as_ref().and_then(|d| d.elements.clone());
+        if let Err(reason) = element::bind(&mut update, shown.as_deref()) {
+            self.finish_step(reply, None, Ok(ResultMsg::Failed(reason)));
+            return;
+        }
         self.active_command = reply.active_tool();
         // Local patch: exact repeats that changed nothing are refused early;
         // a repeat of an action that already worked is allowed but noted.
@@ -1847,6 +1933,11 @@ impl Owner {
         let fragment = matches!(update, Update::Begin(_) | Update::Delta(_));
         let ack = self.ack();
         let settle_limit = self.config.settle_limit;
+        // Local patch: the frame that goes back to the model gets an element
+        // list; inside a block only the last step's frame (or a refusal's)
+        // goes back.
+        let label = reply.tool.is_some() && !instant && !fragment;
+        let last_step = self.block.as_ref().is_none_or(block::BlockRun::on_last_step);
         self.active_command = reply.active_tool();
         self.job = Some(Box::pin(async move {
             let mut progress = None;
@@ -1878,12 +1969,17 @@ impl Owner {
                         && expect == settle::Expect::Visible
                         && settle::wants_fresh_reference(&update)
                         && before.captured_at.elapsed() >= settle::STALE_REFERENCE;
-                    let reference = match fresh {
-                        true => work
+                    // Local patch: a capture-stream frame serves when fresh.
+                    let streamed = fresh
+                        .then(|| work.stream.as_ref()?.fresh(&work.capture_request, super::stream::FRESH))
+                        .flatten();
+                    let reference = match (fresh, streamed) {
+                        (true, Some(frame)) => frame,
+                        (true, None) => work
                             .capture_raw(work.capture_request.clone(), None)
                             .await
                             .unwrap_or_else(|_| before.clone()),
-                        false => before.clone(),
+                        (false, _) => before.clone(),
                     };
                     work.settle = Some(settle::Plan {
                         expect,
@@ -1970,6 +2066,12 @@ impl Owner {
                 Ok(result)
             }
             .await;
+            if label
+                && (last_step
+                    || !matches!(result, Ok(ResultMsg::Executed { .. } | ResultMsg::Verified(_))))
+            {
+                work.label_frame().await;
+            }
             if !fragment {
                 cues.send(HudCueKind::ActionFinished);
             }

@@ -72,6 +72,21 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
         None
     }
     fn record(&self, _primitive: Primitive) {}
+    /// Local patch: blocking accessibility reads and actions; see
+    /// [`DesktopBackend::element_table`].
+    fn element_table(&self, _limits: super::elements::ElementLimits) -> Option<super::elements::ElementTable> {
+        None
+    }
+    fn element_now(&self, _recorded: &super::elements::Element) -> Result<Option<super::elements::Element>, DesktopError> {
+        Ok(None)
+    }
+    fn element_call(
+        &self,
+        _element: &super::elements::Element,
+        _call: &super::elements::ElementCall,
+    ) -> Result<super::elements::ElementCallOutcome, DesktopError> {
+        Ok(super::elements::ElementCallOutcome::Unsupported)
+    }
 }
 
 pub(super) async fn type_chars(
@@ -605,6 +620,48 @@ impl<D: Driver> DesktopBackend for D {
 
     fn capture_backend(&self) -> Option<&'static str> {
         Driver::capture_backend(self)
+    }
+
+    // Local patch: accessibility IPC blocks, so it runs off the async threads.
+    fn element_table(
+        &self,
+        limits: super::elements::ElementLimits,
+    ) -> BoxFuture<'_, Option<super::elements::ElementTable>> {
+        let driver = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || Driver::element_table(&driver, limits))
+                .await
+                .ok()
+                .flatten()
+        })
+    }
+
+    fn element_now(
+        &self,
+        recorded: super::elements::Element,
+    ) -> BoxFuture<'_, Result<Option<super::elements::Element>, DesktopError>> {
+        let driver = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || Driver::element_now(&driver, &recorded))
+                .await
+                .map_err(|e| DesktopError::Backend(e.to_string()))?
+        })
+    }
+
+    fn element_call(
+        &self,
+        element: super::elements::Element,
+        call: super::elements::ElementCall,
+    ) -> BoxFuture<'_, Result<super::elements::ElementCallOutcome, DesktopError>> {
+        let driver = self.clone();
+        let core = self.core();
+        Box::pin(async move {
+            // Serialized with pointer and keyboard input, like any primitive.
+            let _serial = core.actions.lock().await;
+            tokio::task::spawn_blocking(move || Driver::element_call(&driver, &element, &call))
+                .await
+                .map_err(|e| DesktopError::Backend(e.to_string()))?
+        })
     }
 }
 

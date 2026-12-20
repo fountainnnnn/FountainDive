@@ -303,7 +303,8 @@ pub(super) fn acts_on_desktop(update: &Update) -> bool {
             | Action::Drag { .. }
             | Action::Scroll { .. }
             | Action::Key { .. }
-            | Action::Text(_) => true,
+            | Action::Text(_)
+            | Action::Element { .. } => true,
             Action::Inspect { .. }
             | Action::Wait(_)
             | Action::Stop
@@ -333,6 +334,10 @@ pub(super) fn presses_return(update: &Update) -> bool {
     match update {
         Update::Ready(Action::Key { chord }) => key_return(chord),
         Update::Ready(Action::Text(text)) => text.contains(['\r', '\n']),
+        // Local patch: text set into an element is judged like typed text.
+        Update::Ready(Action::Element {
+            text: Some(text), ..
+        }) => text.contains(['\r', '\n']),
         Update::Block(block) => block
             .steps()
             .iter()
@@ -344,6 +349,8 @@ pub(super) fn presses_return(update: &Update) -> bool {
 pub(super) fn clicks(update: &Update) -> bool {
     match update {
         Update::Ready(Action::Click { .. }) => true,
+        // Local patch: pressing an element is a click for every check.
+        Update::Ready(Action::Element { action, .. }) => action.clicks(),
         Update::SemanticAction { intent, .. } => intent.eq_ignore_ascii_case("click"),
         Update::Block(block) => block
             .steps()
@@ -356,6 +363,7 @@ pub(super) fn clicks(update: &Update) -> bool {
 pub(super) fn types_text(update: &Update) -> bool {
     match update {
         Update::Ready(Action::Text(_)) => true,
+        Update::Ready(Action::Element { text: Some(_), .. }) => true,
         Update::SemanticAction { intent, .. } => intent.eq_ignore_ascii_case("clipboard_paste"),
         Update::Block(block) => block
             .steps()
@@ -384,6 +392,10 @@ pub(super) fn describe(update: &Update) -> String {
             format!("{} {}", if *count > 1 { "double-click" } else { "click" }, target(t))
         }
         Update::SemanticAction { intent, target: t, .. } => format!("{intent} {t}"),
+        // Local patch: the element's own role and label, e.g. press the
+        // button "Send".
+        Update::Ready(Action::Element { number, action, .. }) => super::element::describe(update)
+            .unwrap_or_else(|| format!("{} element #{number}", action.name())),
         Update::Block(block) => block
             .steps()
             .iter()
@@ -502,6 +514,16 @@ pub(super) fn requires_review(update: &Update) -> bool {
                     && keys.iter().any(|k| matches!(*k, "delete" | "backspace")))
         }
         Update::Ready(Action::Text(text)) => shell(text) || has_control_key(text),
+        // Local patch: an element is judged by its own label (Send, Delete),
+        // exactly like a click on a control with that name; text set into it
+        // like typed text. An element nobody resolved asks.
+        Update::Ready(Action::Element { .. }) => match super::element::bound(update) {
+            Some((element, verb, text)) => {
+                (verb.clicks() && destructive(&element.label))
+                    || text.is_some_and(|text| shell(text) || has_control_key(text))
+            }
+            None => true,
+        },
         Update::Ready(
             Action::Click {
                 target: Target::Query(label),
@@ -555,6 +577,9 @@ pub(super) fn summary(update: &Update) -> String {
             target: Target::Query(label),
             ..
         }) => format!("Click {label}"),
+        Update::Ready(Action::Element { .. }) => {
+            super::element::describe(update).unwrap_or_default()
+        }
         Update::Ready(Action::Drag {
             to: Target::Query(label),
             ..
@@ -645,6 +670,35 @@ pub(super) fn details(update: &Update) -> std::sync::Arc<crate::overlay::ReviewD
                 ms: delay.as_millis() as u64,
             },
             target: None,
+            application: None,
+            display: None,
+            effect: None,
+        },
+        // Local patch: the review card names the element itself.
+        Update::Ready(Action::Element {
+            element: Some(element),
+            action: verb,
+            text,
+            ..
+        }) => ReviewDetails {
+            action: match (verb, text) {
+                (super::ElementVerb::SetValue, Some(text)) => ReviewAction::Text {
+                    characters: text.chars().count(),
+                },
+                (super::ElementVerb::DoubleClick, _) => ReviewAction::Click {
+                    button: crate::desktop::MouseButton::Left,
+                    count: 2,
+                },
+                (super::ElementVerb::RightClick, _) => ReviewAction::Click {
+                    button: crate::desktop::MouseButton::Right,
+                    count: 1,
+                },
+                _ => ReviewAction::Click {
+                    button: crate::desktop::MouseButton::Left,
+                    count: 1,
+                },
+            },
+            target: Some(element.describe()),
             application: None,
             display: None,
             effect: None,

@@ -142,6 +142,13 @@ pub(super) fn expect(update: &Update) -> Expect {
             }
             Action::Text(text) if text.contains(['\n', '\r']) => Expect::Visible,
             Action::Text(_) | Action::Move { .. } => Expect::Quick,
+            // Local patch: pressing an element acts like a click; focusing
+            // it or setting its text is drawn at once.
+            Action::Element { action, text, .. } => match (action, text) {
+                (_, Some(text)) if text.contains(['\n', '\r']) => Expect::Visible,
+                (super::ElementVerb::Focus | super::ElementVerb::SetValue, _) => Expect::Quick,
+                _ => Expect::Visible,
+            },
             _ => Expect::Once,
         },
         Update::SemanticAction { intent, target, .. } => {
@@ -179,7 +186,12 @@ pub(super) fn wants_fresh_reference(update: &Update) -> bool {
     !matches!(
         update,
         Update::Ready(
-            Action::Click { .. } | Action::Drag { .. } | Action::Scroll { .. } | Action::Move { .. }
+            Action::Click { .. }
+                | Action::Drag { .. }
+                | Action::Scroll { .. }
+                | Action::Move { .. }
+                // Local patch: an element step may fall back to a click.
+                | Action::Element { .. }
         )
     ) && !matches!(update, Update::SemanticAction { intent, .. } if intent.eq_ignore_ascii_case("click"))
 }

@@ -144,6 +144,14 @@ pub(in crate::models) trait Codec: Clone + Send + Sync + 'static {
         completed: bool,
         done: bool,
     ) -> Result<Assistant, ModelError>;
+    /// Local patch: streamed dispatch. The tool calls received so far, in
+    /// order; `None` when this protocol does not stream-dispatch.
+    fn received<'r>(&self, _reply: &'r Self::Reply) -> Option<super::dispatch::Received<'r>> {
+        None
+    }
+    /// Local patch: keep only the first `keep` calls, the last one with new
+    /// arguments when given, so `finish` records exactly what ran.
+    fn salvage(&self, _reply: &mut Self::Reply, _keep: usize, _arguments: Option<String>) {}
 }
 
 #[derive(Clone)]
@@ -186,6 +194,9 @@ struct Transcript {
     /// next request and pruned with the screenshots after the reply.
     video: Vec<crate::video::Frame>,
     video_sent: bool,
+    /// Local patch: streamed dispatch. Notes for the model, sent with the
+    /// next tool results, when part of its last reply did not run.
+    notes: Vec<String>,
 }
 
 /// Local patch: add watch_video stills to a turn, each labelled with its
@@ -214,7 +225,7 @@ fn attach_video(
 /// Local patch: add a user message to a turn that may already end in tool
 /// results, in whatever shape the provider expects (merged into the last
 /// user message where the protocol needs alternating roles).
-fn append_user(codec: &impl Codec, turn: &mut Vec<Value>, text: &str) -> Result<(), ModelError> {
+pub(super) fn append_user(codec: &impl Codec, turn: &mut Vec<Value>, text: &str) -> Result<(), ModelError> {
     let mut message = codec.user(text);
     if let Some(last) = turn.last_mut() {
         if codec.merge_user(last, &mut message)? {
@@ -292,6 +303,7 @@ impl Transcript {
             self.generation = Some(generation);
             self.scene = Scene::default();
             self.video.clear();
+            self.notes.clear();
         }
         Ok(())
     }
@@ -556,6 +568,314 @@ impl<C: Codec> Client<C> {
         }
         Ok(())
     }
+
+    /// Local patch: one attempt with streamed dispatch. The reply is kept by
+    /// the caller, so a timeout or error after a step was handed over still
+    /// leaves what was received.
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_streamed(
+        &self,
+        ctx: &Ctx,
+        epoch: &HttpEpoch,
+        retry: bool,
+        prior: &[Value],
+        turn: &[Value],
+        events: &Events<BrainEvent>,
+        reply: &mut C::Reply,
+        dispatch: &mut super::dispatch::Dispatch,
+        scene: Scene,
+        seq: &mut u64,
+    ) -> Result<(bool, bool), AttemptError> {
+        let cfg = &self.config;
+        let mut tools = declarations_for_mode(cfg.motor, epoch.mode(), cfg.blocks);
+        if C::CHAT && epoch.mode() != crate::control::ExecutionMode::Guide {
+            tools::allow_finish_on_success(&mut tools);
+        }
+        let mut wire = BoundedWire::start(
+            ctx,
+            &cfg.billing,
+            Reports::Cumulative(Some(&cfg.usage)),
+            || {
+                if retry {
+                    cfg.usage.record_retry();
+                }
+                epoch.count_upload(&cfg.usage);
+                self.codec.request(cfg, tools, epoch, prior, turn)
+            },
+        )
+        .await?;
+        *reply = C::Reply::default();
+        let mut completed = false;
+        loop {
+            // The owner stopping the block being written ends the read: the
+            // rest of the reply would not run anyway.
+            let watch = dispatch.open_feed();
+            let next = tokio::select! {
+                biased;
+                _ = async {
+                    match &watch {
+                        Some(feed) => feed.until_stopped().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    dispatch.stop.get_or_insert(super::dispatch::Stop::Owner);
+                    break;
+                }
+                next = wire.next() => next,
+            };
+            let handed = dispatch.started();
+            let Some(record) = next.map_err(|e| {
+                if C::text(reply).is_empty() && !handed {
+                    e
+                } else {
+                    e.non_retryable()
+                }
+            })?
+            else {
+                break;
+            };
+            if completed {
+                continue;
+            }
+            let offset = C::text(reply).len();
+            completed = self.codec.absorb(reply, record).map_err(|e| {
+                if offset == 0 && !dispatch.started() {
+                    e
+                } else {
+                    e.non_retryable()
+                }
+            })?;
+            let delta = &C::text(reply)[offset..];
+            if !delta.is_empty() {
+                events.emit(BrainEvent::TextDelta(delta.into())).await?;
+            }
+            dispatch
+                .scan(self.codec.received(reply), epoch, ctx, scene, seq, events)
+                .await?;
+            if completed && !self.codec.drain_usage() {
+                break;
+            }
+        }
+        Ok((completed, wire.records.done))
+    }
+
+    /// Local patch: `respond` with streamed dispatch. Until a step has been
+    /// handed over it behaves exactly like `respond` (validation, retries);
+    /// after that the request is never sent again and the transcript keeps
+    /// what was actually handed over.
+    async fn respond_streamed(
+        &self,
+        ctx: &Ctx,
+        history: &mut Transcript,
+        mut turn: Vec<Value>,
+        scene: Scene,
+        item: &BrainInput,
+        events: &Events<BrainEvent>,
+    ) -> Result<(), ModelError> {
+        use super::dispatch::{Dispatch, Stop, dropped_note, stopped_note};
+        let config = &self.config;
+        let mut prior = history.messages.as_slice();
+        if let Some((last, rest)) = prior.split_last()
+            && let Some(first) = turn.first_mut()
+            && self.codec.merge_user(last, first)?
+        {
+            prior = rest;
+        }
+        let prior_len = prior.len();
+        let mut recovery = Recovery::default();
+        const BACKOFF_MS: [u64; 3] = [500, 2_000, 8_000];
+        const ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+        let mut transient = 0usize;
+        let mut reply = C::Reply::default();
+        let mut dispatch = Dispatch::new(ctx, config.motor, C::CHAT, config.blocks);
+        let mut seq = history.seq;
+        let mut note = None;
+        let (calls, updates, finish_rule, text, handed) = loop {
+            let attempt = tokio::time::timeout(
+                ATTEMPT_TIMEOUT,
+                self.complete_streamed(
+                    ctx,
+                    &history.epoch,
+                    recovery.attempts() > 0 || transient > 0,
+                    prior,
+                    &turn,
+                    events,
+                    &mut reply,
+                    &mut dispatch,
+                    scene,
+                    &mut seq,
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(AttemptError {
+                    error: ModelError::Transport("model request timed out".into()),
+                    limited: true,
+                })
+            });
+            if !dispatch.started() {
+                // Nothing was handed over: exactly as `respond`.
+                let assistant = match attempt.and_then(|(completed, done)| {
+                    Ok(self
+                        .codec
+                        .finish(std::mem::take(&mut reply), completed, done)?)
+                }) {
+                    Ok(assistant) => assistant,
+                    Err(e) if e.limited && transient < BACKOFF_MS.len() => {
+                        tracing::warn!(attempt = transient + 1, error = %e.error, "retrying the model request");
+                        tokio::time::sleep(std::time::Duration::from_millis(BACKOFF_MS[transient])).await;
+                        transient += 1;
+                        dispatch = Dispatch::new(ctx, config.motor, C::CHAT, config.blocks);
+                        continue;
+                    }
+                    Err(e) => return Err(e.error),
+                };
+                let mut ids = HashSet::new();
+                if assistant
+                    .calls
+                    .iter()
+                    .any(|c| c.id.trim().is_empty() || !ids.insert(&c.id))
+                {
+                    return Err(invalid_response());
+                }
+                log_calls(&assistant);
+                turn.extend(assistant.items);
+                match history
+                    .epoch
+                    .batch(config.motor, assistant.calls.iter(), C::CHAT, config.blocks)
+                {
+                    Ok((updates, finish)) => {
+                        break (assistant.calls, updates, finish, assistant.text, 0);
+                    }
+                    Err(batch) => {
+                        recovery.retry(batch.error)?;
+                        let answers = assistant
+                            .calls
+                            .iter()
+                            .zip(batch.responses)
+                            .map(|(call, feedback)| self.codec.answer(call, &feedback))
+                            .collect();
+                        turn.extend(self.codec.answers(answers));
+                        dispatch = Dispatch::new(ctx, config.motor, C::CHAT, config.blocks);
+                        continue;
+                    }
+                }
+            }
+            // Something has run, or is about to: never send this request again.
+            let (finished, error) = match &attempt {
+                Ok((completed, done)) => (*completed || *done, None),
+                Err(e) => (false, Some(e.error.to_string())),
+            };
+            let (calls, broken) = match self.codec.received(&reply) {
+                Some(received) => (
+                    received
+                        .calls
+                        .iter()
+                        .map(|call| Call {
+                            id: call.id.to_owned(),
+                            name: call.name.to_owned(),
+                            arguments: call.arguments.to_owned(),
+                            ..Default::default()
+                        })
+                        .collect::<Vec<_>>(),
+                    received.broken,
+                ),
+                None => (Vec::new(), true),
+            };
+            if finished && error.is_none() && !broken && dispatch.stop.is_none() {
+                let mut ids = HashSet::new();
+                let distinct = calls
+                    .iter()
+                    .all(|c| !c.id.trim().is_empty() && ids.insert(&c.id));
+                match history
+                    .epoch
+                    .batch(config.motor, calls.iter(), C::CHAT, config.blocks)
+                {
+                    Ok((updates, finish)) if distinct => {
+                        let assistant = self.codec.finish(std::mem::take(&mut reply), true, true)?;
+                        log_calls(&assistant);
+                        turn.extend(assistant.items);
+                        break (assistant.calls, updates, finish, assistant.text, dispatch.handed);
+                    }
+                    Ok(_) => dispatch.stop = Some(Stop::Invalid("Tool call ids were missing or repeated".into())),
+                    Err(batch) => dispatch.stop = Some(Stop::Invalid(batch.error.to_string())),
+                }
+            }
+            let why = error.or_else(|| {
+                (broken || !finished).then(|| "the reply was cut off".to_owned())
+            });
+            let kept = dispatch.cut(calls.len(), why.clone());
+            if dispatch.stop == Some(Stop::Owner) && kept.steps > 0 {
+                note = Some(stopped_note(kept.steps));
+            } else if kept.dropped > 0 {
+                let reason = match &dispatch.stop {
+                    Some(Stop::Owner) => "a step before them was stopped".to_owned(),
+                    Some(Stop::Invalid(error)) => error.clone(),
+                    None => why.clone().unwrap_or_else(|| "the reply ended early".into()),
+                };
+                note = Some(dropped_note(kept.keep, kept.dropped, &reason));
+            }
+            tracing::warn!(
+                kept = kept.keep,
+                dropped = kept.dropped,
+                stop = ?dispatch.stop,
+                error = ?why,
+                "streamed reply ended early; keeping what was handed over"
+            );
+            self.codec.salvage(&mut reply, kept.keep, kept.arguments);
+            let assistant = self.codec.finish(std::mem::take(&mut reply), true, true)?;
+            log_calls(&assistant);
+            turn.extend(assistant.items);
+            let handed = assistant.calls.len();
+            break (assistant.calls, Vec::new(), FinishOnSuccess::Never, assistant.text, handed);
+        };
+        if history.epoch.sending_image() || std::mem::take(&mut history.video_sent) {
+            self.codec.prune_images(&mut turn);
+        }
+        if dispatch.started() {
+            history.epoch.accepted_early();
+        } else {
+            history.epoch.accepted(events).await?;
+        }
+        history.seq = seq;
+        history.epoch.stage(item, &text);
+        history.scene = scene;
+        if prior_len < history.completed && !calls.is_empty() {
+            history.completed = prior_len;
+            history.merged = history.messages.pop();
+        }
+        history.messages.truncate(prior_len);
+        history.messages.extend(turn);
+        history.pending = calls;
+        history.finish_rule = finish_rule;
+        history.results.clear();
+        history.notes.extend(note);
+        if history.pending.is_empty() {
+            history.merged = None;
+            history.completed = history.messages.len();
+            history.epoch.commit_staged();
+            history.epoch.finished(events).await?;
+        } else {
+            for (call, update) in history.pending.iter().zip(updates).skip(handed) {
+                events
+                    .emit(scene.event(ctx, &mut history.seq, call.id.clone(), update))
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Local diagnostic: which tool the model chose; typed text is not logged.
+fn log_calls(reply: &Assistant) {
+    for call in &reply.calls {
+        let args = call.arguments.clone();
+        let args = if call.name == "text" { "<text>".to_owned() } else { args.chars().take(200).collect() };
+        tracing::debug!(tool = %call.name, %args, "model tool call");
+    }
+    if reply.calls.is_empty() {
+        tracing::debug!(reply = %reply.text.chars().take(160).collect::<String>(), "model reply");
+    }
 }
 
 impl<C: Codec> Brain for Client<C> {
@@ -645,6 +965,9 @@ impl<C: Codec> Brain for Client<C> {
                             continue;
                         }
                         AfterTools::Respond(mut answers) => {
+                            for note in std::mem::take(&mut history.notes) {
+                                append_user(&client.codec, &mut answers, &note)?;
+                            }
                             for text in std::mem::take(&mut history.interjections) {
                                 append_user(&client.codec, &mut answers, &text)?;
                                 history.epoch.heard(&text);
@@ -698,11 +1021,14 @@ impl<C: Codec> Brain for Client<C> {
                 let mut scene = history.scene;
                 if let Some((o, revision)) = screen.take() {
                     history.epoch.offer(&o, revision, &mut scene);
+                    // Local patch: the element list built for this frame.
+                    let list = super::elements::for_observation(&o);
                     let vision = &client.config.vision;
                     let image = media::jpeg(o.frame, vision.vision_max_edge).await?;
                     client
                         .codec
                         .attach_image(&mut turn, image, &vision.image_detail)?;
+                    super::elements::attach(&client.codec, &mut history.messages, &mut turn, list)?;
                 }
                 if !history.video.is_empty() && !turn.is_empty() {
                     let frames = std::mem::take(&mut history.video);
@@ -711,9 +1037,18 @@ impl<C: Codec> Brain for Client<C> {
                     history.video_sent = true;
                 }
                 let staged = spoken_turn.as_ref().unwrap_or(&item);
-                client
-                    .respond(&ctx, &mut history, turn, scene, staged, &events)
-                    .await?;
+                // Local patch: streamed dispatch, where the owner switched it on.
+                if crate::control::feed::allowed(&ctx.session_id)
+                    && client.codec.received(&C::Reply::default()).is_some()
+                {
+                    client
+                        .respond_streamed(&ctx, &mut history, turn, scene, staged, &events)
+                        .await?;
+                } else {
+                    client
+                        .respond(&ctx, &mut history, turn, scene, staged, &events)
+                        .await?;
+                }
             }
             Ok(())
         })

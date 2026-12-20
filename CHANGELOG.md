@@ -2,6 +2,12 @@
 
 All notable changes to FountainDive. Versions follow [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Added
+- Speech over music or other voices: when the room hides the pause after a sentence, the growing clip is transcribed about once a second and the utterance ends when the words stop changing, instead of waiting for the 10-second bound. On recordings from a room with music, the final text arrived 1.0–2.0 s after the last word. Music-only stretches no longer produce stray transcripts. Quiet rooms use the acoustic pause as before.
+- Numbered accessibility elements: each screenshot comes with a list of the controls in the app in front, and the new `element` tool (also usable inside `action_block`) presses, focuses or fills one by number instead of clicking at guessed coordinates. The element is checked again before acting, and send, submit and delete controls still ask first. See [docs/macos.md](docs/macos.md).
+
 ## [0.5.0] - 2026-12-21
 
 First packaged release.

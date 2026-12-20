@@ -25,7 +25,7 @@ impl FinishOnSuccess {
     fn for_tool(name: &str) -> Self {
         match name {
             "annotate" | "circle" | "box" | "arrow" | "label" | "clear" | "key" | "text"
-            | "move" => Self::OnExecuted,
+            | "move" | "element" => Self::OnExecuted,
             "click" | "drag" | "scroll" => Self::OnConfirmed,
             _ => Self::Never,
         }
@@ -71,6 +71,12 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
             "properties":{"query":string,"point":point}
         })
     };
+    // Local patch: a numbered element from the list next to the screenshot.
+    let element = json!({
+        "number":{"type":"integer","minimum":1,"description":"The element's number in the element list."},
+        "action":{"type":"string","enum":["press","double_click","right_click","focus","set_value"]},
+        "text":{"type":"string","description":"set_value only: the field's new text."}
+    });
     let signed = json!({"type":"integer","minimum":i32::MIN,"maximum":i32::MAX});
     let size = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
     let rect = json!({
@@ -195,12 +201,19 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
                     "type_text":{"type":"object","properties":{"text":string},"required":["text"]},
                     "press_key":{"type":"object","properties":{"chord":{"type":"array","items":string,"minItems":1}},"required":["chord"]},
                     "scroll":{"type":"object","properties":{"target":target,"delta":{"type":"integer","minimum":-20,"maximum":20}},"required":["target","delta"]},
-                    "wait":{"type":"object","properties":{"ms":{"type":"integer","minimum":0}},"required":["ms"]}
+                    "wait":{"type":"object","properties":{"ms":{"type":"integer","minimum":0}},"required":["ms"]},
+                    "element":{"type":"object","properties":element.clone(),"required":["number","action"]}
                 }}
             }}),
             &["steps"],
         ),
         function("clear", &drawing("Clear the annotations."), json!({}), &[]),
+        function(
+            "element",
+            "Act on a control from the element list that comes with the screenshot, by its number. action: press (its own action, for buttons, checkboxes, tabs, links, menu items and rows; else a click at its centre), double_click, right_click (its menu), focus (keyboard focus), set_value (replace a text field's text with text). If the element moved or is gone, nothing happens and a new screenshot and list come back.",
+            element,
+            &["number", "action"],
+        ),
         function(
             "semantic_action",
             "Request a native action: focus_window, launch_app, open_url, clipboard_paste, or a fast shortcut that needs no screen: run_shell (target is a zsh command; returns its output), applescript (target is AppleScript for Mac apps such as Notes, Finder, Calendar, Safari; returns its result), read_url (target is a URL; returns the page as plain text), read_screen (target empty; returns every line of text on the main screen with its x,y position, exactly as written, in any language), watch_video (target is a video URL or file path, or empty for the video in the browser tab or player in front; optional from/to in seconds pick a part; returns the transcript with times, and stills from the video follow as images). Use click or key to minimize or close a window.",
@@ -709,6 +722,13 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
                     let Some(map) = item.as_object_mut() else {
                         continue;
                     };
+                    // Local patch: the same verb spellings as the element tool.
+                    if let Some(body) = map.get_mut("element").and_then(Value::as_object_mut)
+                        && let Some(verb) = body.get("action").and_then(Value::as_str)
+                        && let Some(verb) = element_verb(verb)
+                    {
+                        body.insert("action".into(), serde_json::to_value(verb).unwrap_or_default());
+                    }
                     for variant in ["move", "click", "scroll"] {
                         if let Some(body) = map.get_mut(variant).and_then(Value::as_object_mut)
                             && let Some(raw) = body.get("target")
@@ -819,6 +839,24 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
         )?)),
         "stop" => Action::Stop,
         "clear" => Action::Clear,
+        "element" => {
+            let action = args["action"]
+                .as_str()
+                .and_then(element_verb)
+                .ok_or_else(|| {
+                    invalid("action must be press, double_click, right_click, focus or set_value")
+                })?;
+            Action::Element {
+                number: integer(&args["number"], "number must be an element number, 1 or more")?,
+                action,
+                text: match &args["text"] {
+                    Value::Null => None,
+                    Value::String(text) => Some(text.clone()),
+                    _ => return Err(invalid("text must be a string")),
+                },
+                element: None,
+            }
+        }
         "move" => Action::Move {
             target: target(&args["target"], "target")?,
         },
@@ -882,6 +920,25 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
         }
     };
     Ok(Update::Ready(action))
+}
+
+/// Local patch: element actions, accepting common spellings.
+fn element_verb(raw: &str) -> Option<crate::control::ElementVerb> {
+    use crate::control::ElementVerb;
+    let words: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    Some(match words.as_str() {
+        "press" | "click" | "activate" | "tap" => ElementVerb::Press,
+        "doubleclick" | "double" => ElementVerb::DoubleClick,
+        "rightclick" | "showmenu" | "contextmenu" | "menu" => ElementVerb::RightClick,
+        "focus" => ElementVerb::Focus,
+        "setvalue" | "settext" | "type" | "typeinto" | "fill" => ElementVerb::SetValue,
+        _ => return None,
+    })
 }
 
 pub fn valid_point(p: NormPoint) -> bool {
@@ -956,6 +1013,47 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn element_calls_parse_alone_and_inside_blocks() {
+        use crate::control::{ActionBlockStep, ElementVerb};
+        assert_eq!(
+            update("element", json!({"number":12,"action":"press"})).unwrap(),
+            Update::Ready(Action::Element {
+                number: 12,
+                action: ElementVerb::Press,
+                text: None,
+                element: None,
+            })
+        );
+        assert!(matches!(
+            update("element", json!({"number":2,"action":"set_value","text":"ann"})).unwrap(),
+            Update::Ready(Action::Element { action: ElementVerb::SetValue, text: Some(t), .. }) if t == "ann"
+        ));
+        for bad in [
+            json!({"number":0,"action":"press"}),
+            json!({"number":3,"action":"explode"}),
+            json!({"number":3,"action":"set_value"}),
+            json!({"number":3,"action":"press","text":"x"}),
+            json!({"number":3,"action":"press","point":{"x":0.1,"y":0.2}}),
+        ] {
+            assert!(update("element", bad.clone()).is_err(), "{bad}");
+        }
+        // Grounded mode has no coordinates to object to.
+        assert!(checked(super::super::MotorMode::Grounded, "element", json!({"number":1,"action":"focus"}), true).is_ok());
+        let Update::Block(block) = update(
+            "action_block",
+            json!({"steps":[{"element":{"number":4,"action":"click"}},{"element":{"number":5,"action":"set_value","text":"hi"}}]}),
+        )
+        .unwrap() else {
+            panic!("block");
+        };
+        assert_eq!(
+            block.steps()[0],
+            ActionBlockStep::Element { number: 4, action: ElementVerb::Press, text: None }
+        );
+        assert!(declarations(super::super::MotorMode::Direct).iter().any(|t| t["name"] == "element"));
     }
 
     #[test]

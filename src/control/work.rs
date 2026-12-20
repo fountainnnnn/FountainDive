@@ -33,6 +33,10 @@ pub(super) struct Work {
     pub settled: Option<super::settle::Settled>,
     /// Local patch: the finished step's effect, for the model's tool result.
     pub effect: Option<super::settle::StepEffect>,
+    /// Local patch: the background capture stream, when switched on.
+    pub stream: Option<Arc<super::stream::CaptureStream>>,
+    /// Local patch: build element lists for frames the model will see.
+    pub elements: bool,
 }
 
 // A sequence of inconclusive tool results must not drive an unbounded
@@ -181,6 +185,12 @@ impl Work {
     pub(super) async fn settle(&mut self) -> Result<Observation, ControlError> {
         use crate::frame::{FrameSignature, changed};
         let plan = self.settle.take();
+        // Local patch: with the capture stream running, settle on its frames.
+        if let Some(plan) = &plan
+            && let Some(result) = self.settle_on_stream(plan.clone()).await
+        {
+            return result;
+        }
         let request = self.capture_request.clone();
         let started = Instant::now();
         let mut frame = self.capture(request.clone()).await?;
@@ -361,6 +371,12 @@ impl Work {
                     }
                 }
             }
+            // Local patch: an element step is shown on the element itself.
+            Update::Ready(Action::Element {
+                element: Some(element),
+                action,
+                ..
+            }) => super::element::resolved(element, *action),
             Update::Block(_) => {
                 return Err(ControlError::InvalidRequest(
                     "Action block resolution pending scheduler integration".into(),
@@ -646,6 +662,16 @@ impl Work {
                     .await?,
                 None,
             ),
+            // Local patch: a numbered element, checked again before acting.
+            Update::Ready(Action::Element {
+                action,
+                text,
+                element,
+                ..
+            }) => match self.element_step(&before, action, text, element).await? {
+                Ok(receipt) => (receipt, None),
+                Err(refused) => return Ok(refused),
+            },
             Update::Ready(action) => {
                 effect = match &action {
                     Action::Click { .. } => "The requested target was clicked.",

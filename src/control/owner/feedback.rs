@@ -346,6 +346,29 @@ impl DesktopBackend for ActionFeedback {
     fn capture_backend(&self) -> Option<&'static str> {
         self.desktop.capture_backend()
     }
+
+    // Local patch: element actions reach the real desktop through this wrapper.
+    fn element_table(
+        &self,
+        limits: crate::desktop::elements::ElementLimits,
+    ) -> BoxFuture<'_, Option<crate::desktop::elements::ElementTable>> {
+        self.desktop.element_table(limits)
+    }
+
+    fn element_now(
+        &self,
+        recorded: crate::desktop::elements::Element,
+    ) -> BoxFuture<'_, Result<Option<crate::desktop::elements::Element>, DesktopError>> {
+        self.desktop.element_now(recorded)
+    }
+
+    fn element_call(
+        &self,
+        element: crate::desktop::elements::Element,
+        call: crate::desktop::elements::ElementCall,
+    ) -> BoxFuture<'_, Result<crate::desktop::elements::ElementCallOutcome, DesktopError>> {
+        self.desktop.element_call(element, call)
+    }
 }
 
 // Never echo a run of printable keys, even if it was submitted as a chord.

@@ -12,12 +12,15 @@ use tokio::{
 pub mod block;
 mod canvas;
 pub mod claim;
+mod element;
+pub mod feed;
 mod gate;
 mod instant;
 mod motion;
 mod native;
 mod owner;
 mod settle;
+pub mod stream;
 pub mod validation;
 mod work;
 
@@ -210,6 +213,51 @@ pub enum Action {
         text: String,
     },
     Clear,
+    /// Local patch: act on element `number` of the element list that came
+    /// with the screenshot.
+    Element {
+        number: u32,
+        action: ElementVerb,
+        /// The text for `set_value`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        /// The listed element, filled in by the owner from the list the
+        /// model saw, never from the model or a client.
+        #[serde(skip)]
+        element: Option<Box<crate::desktop::elements::Element>>,
+    },
+}
+
+/// Local patch: what to do with a numbered element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElementVerb {
+    /// Its own action (AXPress), else a click at its centre.
+    Press,
+    DoubleClick,
+    /// Its context menu (AXShowMenu), else a right click at its centre.
+    RightClick,
+    /// Keyboard focus.
+    Focus,
+    /// Replace a text field's value.
+    SetValue,
+}
+
+impl ElementVerb {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Press => "press",
+            Self::DoubleClick => "double-click",
+            Self::RightClick => "right-click",
+            Self::Focus => "focus",
+            Self::SetValue => "set the value of",
+        }
+    }
+
+    /// Whether it ends in a click, for the send check.
+    pub fn clicks(self) -> bool {
+        matches!(self, Self::Press | Self::DoubleClick | Self::RightClick)
+    }
 }
 
 /// A pinned pixel and its optional target box in virtual desktop coordinates.
@@ -447,6 +495,12 @@ pub struct ControlConfig {
     /// and settle before its result frame is taken. Zero takes the frame at
     /// once, as before.
     pub settle_limit: Duration,
+    /// Local patch: run each tool call, and each step of an action block, as
+    /// soon as the model has finished writing it (`FOUNTAINDIVE_STREAM_DISPATCH`).
+    pub stream_dispatch: bool,
+    /// Local patch: keep a fresh frame ready while acting
+    /// (`FOUNTAINDIVE_CAPTURE_STREAM`).
+    pub capture_stream: bool,
 }
 
 const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(1000); // local patch: was 350
@@ -490,6 +544,8 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
                 ..Default::default()
             },
             settle_limit: settle::DEFAULT_LIMIT,
+            stream_dispatch: feed::switch(),
+            capture_stream: stream::switch(),
         }
     }
 }

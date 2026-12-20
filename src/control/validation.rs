@@ -126,6 +126,27 @@ impl ControlValidation {
                 "Invalid wait",
             ),
             Action::Inspect { target: None } | Action::Stop | Action::Clear => Ok(()),
+            // Local patch: numbered elements.
+            Action::Element {
+                number,
+                action,
+                text,
+                ..
+            } => {
+                require(*number > 0, "element must be a listed number, 1 or more")?;
+                match (action, text) {
+                    (super::ElementVerb::SetValue, Some(text)) => {
+                        require(!text.is_empty(), "set_value needs text")
+                    }
+                    (super::ElementVerb::SetValue, None) => {
+                        Err(ControlError::InvalidRequest("set_value needs text".into()))
+                    }
+                    (_, Some(_)) => Err(ControlError::InvalidRequest(
+                        "text applies only to set_value".into(),
+                    )),
+                    (_, None) => Ok(()),
+                }
+            }
         }
     }
 

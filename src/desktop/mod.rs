@@ -10,6 +10,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 mod driver;
+pub mod elements;
 pub mod fake;
 mod geometry;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
@@ -144,6 +145,34 @@ pub trait DesktopBackend: Send + Sync {
     /// Name of the capture helper, when one is used, for diagnostics.
     fn capture_backend(&self) -> Option<&'static str> {
         None
+    }
+
+    /// Local patch: the numbered accessibility elements of the app in front,
+    /// built within `limits`. None where the desktop cannot read them.
+    fn element_table(&self, limits: elements::ElementLimits) -> BoxFuture<'_, Option<elements::ElementTable>> {
+        let _ = limits;
+        Box::pin(async { None })
+    }
+
+    /// Local patch: read one element of a table this backend built again, as
+    /// it is now. None when it is gone or its app or window left the front.
+    fn element_now(
+        &self,
+        recorded: elements::Element,
+    ) -> BoxFuture<'_, Result<Option<elements::Element>, DesktopError>> {
+        let _ = recorded;
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Local patch: run a native action on one element of a table this
+    /// backend built.
+    fn element_call(
+        &self,
+        element: elements::Element,
+        call: elements::ElementCall,
+    ) -> BoxFuture<'_, Result<elements::ElementCallOutcome, DesktopError>> {
+        let _ = (element, call);
+        Box::pin(async { Ok(elements::ElementCallOutcome::Unsupported) })
     }
 }
 

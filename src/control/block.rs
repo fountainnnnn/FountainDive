@@ -73,6 +73,13 @@ pub enum ActionBlockStep {
     Wait {
         ms: u64,
     },
+    /// Local patch: act on a numbered element; see [`Action::Element`].
+    Element {
+        number: u32,
+        action: super::ElementVerb,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
 }
 
 impl From<ActionBlockStep> for Action {
@@ -92,6 +99,16 @@ impl From<ActionBlockStep> for Action {
             ActionBlockStep::PressKey { chord } => Self::Key { chord },
             ActionBlockStep::Scroll { target, delta } => Self::Scroll { target, delta },
             ActionBlockStep::Wait { ms } => Self::Wait(Duration::from_millis(ms)),
+            ActionBlockStep::Element {
+                number,
+                action,
+                text,
+            } => Self::Element {
+                number,
+                action,
+                text,
+                element: None,
+            },
         }
     }
 }
@@ -116,18 +133,27 @@ pub enum BlockOutcome {
 /// The owner holds exactly one cursor while an elementary job is in flight.
 /// Removing it discards the tail, including when a step enters review.
 pub(super) struct BlockRun {
-    remaining: std::vec::IntoIter<ActionBlockStep>,
+    remaining: std::collections::VecDeque<ActionBlockStep>,
     observation_id: Option<u64>,
     total: usize,
     completed: usize,
     previews: Vec<super::ConfirmPreview>,
+    /// Local patch: streamed dispatch. The rest of the block is still being
+    /// written by the model and arrives through this feed.
+    feed: Option<super::feed::FeedReader>,
+    closed: Option<super::feed::Close>,
+    discarded: bool,
 }
 
 impl BlockRun {
-    pub fn start(block: ActionBlock, observation_id: Option<u64>) -> (Self, super::Update) {
-        let mut remaining = block.into_steps().into_iter();
+    pub fn start(
+        block: ActionBlock,
+        observation_id: Option<u64>,
+        feed: Option<super::feed::FeedReader>,
+    ) -> (Self, super::Update) {
+        let mut remaining: std::collections::VecDeque<_> = block.into_steps().into();
         let total = remaining.len();
-        let first = remaining.next().expect("validated nonempty block");
+        let first = remaining.pop_front().expect("validated nonempty block");
         (
             Self {
                 remaining,
@@ -135,9 +161,54 @@ impl BlockRun {
                 total,
                 completed: 0,
                 previews: Vec::new(),
+                feed,
+                closed: None,
+                discarded: false,
             },
             super::Update::Ready(first.into()),
         )
+    }
+
+    /// Local patch: the feed to wait on when the received steps have all run
+    /// and the model has not finished the block yet.
+    pub fn feed(&self) -> Option<std::sync::Arc<super::feed::BlockFeed>> {
+        self.feed.as_ref().map(|feed| feed.0.clone())
+    }
+
+    /// Local patch: move the steps that have arrived meanwhile into the run.
+    fn pull(&mut self) {
+        let Some(feed) = self.feed.as_ref().filter(|_| !self.discarded) else {
+            return;
+        };
+        while self.closed.is_none()
+            && let Some(next) = feed.0.try_next()
+        {
+            match next {
+                super::feed::Fed::Step(step) => {
+                    self.total += 1;
+                    self.remaining.push_back(step);
+                }
+                super::feed::Fed::Closed(close) => self.closed = Some(close),
+            }
+        }
+    }
+
+    /// Local patch: what the block runner does with a step or close that
+    /// arrived while it waited.
+    pub fn fed(
+        &mut self,
+        fed: super::feed::Fed,
+        state: SessionState,
+    ) -> ControlFlow<ResultMsg, Option<super::Update>> {
+        match fed {
+            super::feed::Fed::Step(step) if !self.discarded => {
+                self.total += 1;
+                self.remaining.push_back(step);
+            }
+            super::feed::Fed::Step(_) => {}
+            super::feed::Fed::Closed(close) => self.closed = Some(close),
+        }
+        self.after_step(state)
     }
 
     /// Local patch: the 1-based number of the step in flight.
@@ -145,13 +216,19 @@ impl BlockRun {
         self.completed + 1
     }
 
+    /// Local patch: no received step is waiting behind the one in flight.
+    pub fn on_last_step(&self) -> bool {
+        self.remaining.is_empty()
+    }
+
     pub fn observation_id(&self) -> Option<u64> {
         self.observation_id
     }
 
     pub fn next(&mut self) -> Option<super::Update> {
+        self.pull();
         self.remaining
-            .next()
+            .pop_front()
             .map(|step| super::Update::Ready(step.into()))
     }
 
@@ -190,10 +267,21 @@ impl BlockRun {
     }
 
     pub fn discard_tail(&mut self) {
+        self.pull();
         self.remaining = Default::default();
+        self.discarded = true;
+        if let Some(feed) = &self.feed {
+            feed.0.stop();
+        }
     }
 
-    fn abort(&self, state: SessionState, reason: Reason) -> ResultMsg {
+    fn abort(&mut self, state: SessionState, reason: Reason) -> ResultMsg {
+        // Local patch: count the streamed steps that arrived but will not
+        // run, and stop the model's side from feeding more.
+        self.pull();
+        if let Some(feed) = &self.feed {
+            feed.0.stop();
+        }
         ResultMsg::Block(BlockOutcome::Aborted {
             completed_steps: self.completed,
             planned_steps: self.total - self.completed,
@@ -202,11 +290,13 @@ impl BlockRun {
         })
     }
 
+    /// `Continue(None)` (streamed blocks only): every step received so far
+    /// has run; wait on [`Self::feed`] for the next one.
     pub fn advance(
         &mut self,
         result: Result<ResultMsg, ControlError>,
         state: SessionState,
-    ) -> ControlFlow<ResultMsg, super::Update> {
+    ) -> ControlFlow<ResultMsg, Option<super::Update>> {
         match result {
             Ok(ResultMsg::Planned { .. }) => {
                 return ControlFlow::Break(ResultMsg::Block(BlockOutcome::Planned {
@@ -234,8 +324,28 @@ impl BlockRun {
             Err(error) => return ControlFlow::Break(self.abort(state, error.to_string())),
             Ok(ResultMsg::Block(_)) => unreachable!("elementary step cannot return a block"),
         }
+        self.after_step(state)
+    }
+
+    fn after_step(&mut self, state: SessionState) -> ControlFlow<ResultMsg, Option<super::Update>> {
         if state == SessionState::Paused {
             return ControlFlow::Break(self.abort(state, super::gate::INEFFECTIVE_REASON.into()));
+        }
+        if self.feed.is_some() && !self.discarded {
+            // Local patch: a streamed block ends when the model's side closes
+            // it, not when the steps received so far have run.
+            if let Some(next) = self.next() {
+                return ControlFlow::Continue(Some(next));
+            }
+            return match self.closed.clone() {
+                None => ControlFlow::Continue(None),
+                Some(super::feed::Close::Complete) => {
+                    ControlFlow::Break(ResultMsg::Block(BlockOutcome::Completed {
+                        completed_steps: self.completed,
+                    }))
+                }
+                Some(super::feed::Close::Cut(reason)) => ControlFlow::Break(self.abort(state, reason)),
+            };
         }
         if self.completed == self.total {
             return ControlFlow::Break(ResultMsg::Block(BlockOutcome::Completed {
@@ -243,10 +353,96 @@ impl BlockRun {
             }));
         }
         match self.next() {
-            Some(next) => ControlFlow::Continue(next),
+            Some(next) => ControlFlow::Continue(Some(next)),
             None => {
                 ControlFlow::Break(self.abort(state, "Remaining steps cancelled for review".into()))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod streamed {
+    //! Local patch: a block whose steps arrive while the model writes them.
+    use super::*;
+    use crate::control::feed::{BlockFeed, Close, Fed, FeedReader};
+    use std::sync::Arc;
+
+    fn text(t: &str) -> ActionBlockStep {
+        ActionBlockStep::TypeText { text: t.into() }
+    }
+
+    fn done() -> Result<ResultMsg, ControlError> {
+        let now = tokio::time::Instant::now();
+        Ok(ResultMsg::Executed {
+            receipt: crate::desktop::Receipt {
+                observation_id: 1,
+                started_at: now,
+                completed_at: now,
+            },
+            timings: crate::control::Timings {
+                queued: Duration::ZERO,
+                grounding: None,
+                execution: Duration::ZERO,
+            },
+        })
+    }
+
+    fn start(feed: &Arc<BlockFeed>) -> BlockRun {
+        let block = ActionBlock::new(vec![text("a")]).unwrap();
+        BlockRun::start(block, Some(1), Some(FeedReader(feed.clone()))).0
+    }
+
+    #[test]
+    fn waits_for_steps_and_ends_on_the_close() {
+        let feed = Arc::new(BlockFeed::default());
+        let mut run = start(&feed);
+        assert_eq!(run.advance(done(), SessionState::Running), ControlFlow::Continue(None));
+        let next = run.fed(Fed::Step(text("b")), SessionState::Running);
+        assert_eq!(next, ControlFlow::Continue(Some(super::super::Update::Ready(super::super::Action::Text("b".into())))));
+        feed.push(text("c"));
+        assert!(matches!(run.advance(done(), SessionState::Running), ControlFlow::Continue(Some(_))));
+        feed.close(Close::Complete);
+        assert_eq!(
+            run.advance(done(), SessionState::Running),
+            ControlFlow::Break(ResultMsg::Block(BlockOutcome::Completed { completed_steps: 3 }))
+        );
+    }
+
+    #[test]
+    fn a_cut_or_failed_step_reports_what_ran_and_stops_the_writer() {
+        let feed = Arc::new(BlockFeed::default());
+        let mut run = start(&feed);
+        assert_eq!(run.advance(done(), SessionState::Running), ControlFlow::Continue(None));
+        let flow = run.fed(Fed::Closed(Close::Cut("broke off".into())), SessionState::Running);
+        assert!(matches!(
+            flow,
+            ControlFlow::Break(ResultMsg::Block(BlockOutcome::Aborted { completed_steps: 1, planned_steps: 0, ref reason, .. })) if reason == "broke off"
+        ));
+
+        let feed = Arc::new(BlockFeed::default());
+        let mut run = start(&feed);
+        feed.push(text("b"));
+        feed.push(text("c"));
+        let flow = run.advance(Ok(ResultMsg::Failed("no".into())), SessionState::Running);
+        assert!(matches!(
+            flow,
+            ControlFlow::Break(ResultMsg::Block(BlockOutcome::Aborted { completed_steps: 0, planned_steps: 3, .. }))
+        ));
+        assert!(feed.stopped(), "the model side stops writing");
+    }
+
+    #[test]
+    fn a_review_discards_the_tail_and_later_steps_never_run() {
+        let feed = Arc::new(BlockFeed::default());
+        let mut run = start(&feed);
+        run.discard_tail();
+        assert!(feed.stopped());
+        feed.push(text("late"));
+        // The reviewed step ran; nothing else does.
+        assert_eq!(
+            run.advance(done(), SessionState::Running),
+            ControlFlow::Break(ResultMsg::Block(BlockOutcome::Completed { completed_steps: 1 }))
+        );
     }
 }

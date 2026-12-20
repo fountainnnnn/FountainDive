@@ -806,6 +806,33 @@ impl HttpEpoch {
             .await
     }
 
+    /// Local patch: streamed dispatch hands steps over before the reply is
+    /// complete, so the epoch and frame receipt go out first, once.
+    pub fn early_acceptance(&self) -> Vec<BrainEvent> {
+        let Some(delivery) = self.delivery else {
+            return Vec::new();
+        };
+        let PromptEpoch {
+            connection_id,
+            prompt_epoch,
+        } = self.id();
+        vec![
+            BrainEvent::EpochStarted {
+                connection_id,
+                prompt_epoch,
+            },
+            BrainEvent::FrameDelivery {
+                epoch: self.id(),
+                delivery,
+            },
+        ]
+    }
+
+    /// Local patch: the receipt already went out with the first step.
+    pub fn accepted_early(&mut self) {
+        self.delivery = None;
+    }
+
     pub fn batch<'a>(
         &self,
         motor: super::MotorMode,

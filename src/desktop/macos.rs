@@ -13,6 +13,7 @@ use core_graphics::{
 };
 use std::sync::{Mutex, RwLock};
 
+mod elements;
 mod filter;
 mod monitor;
 pub(crate) mod objc;
@@ -591,6 +592,25 @@ impl Driver for MacDesktop {
 
     fn caps(&self) -> Capabilities {
         self.capabilities
+    }
+
+    // Local patch: the accessibility element table and actions on its elements.
+    fn element_table(&self, limits: super::elements::ElementLimits) -> Option<super::elements::ElementTable> {
+        let screens = self.screens.read().unwrap().clone();
+        elements::table(&screens, limits)
+    }
+
+    fn element_now(&self, recorded: &super::elements::Element) -> Result<Option<super::elements::Element>, DesktopError> {
+        let screens = self.screens.read().unwrap().clone();
+        elements::now(&screens, recorded)
+    }
+
+    fn element_call(
+        &self,
+        element: &super::elements::Element,
+        call: &super::elements::ElementCall,
+    ) -> Result<super::elements::ElementCallOutcome, DesktopError> {
+        elements::call(element, call)
     }
 }
 

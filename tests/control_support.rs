@@ -84,6 +84,11 @@ pub struct Harness {
     pub media_at: Mutex<Option<std::time::Instant>>,
     /// Local patch: the app in front, instead of "Editor".
     pub front_app: Mutex<Option<String>>,
+    /// Local patch: the accessibility elements of the app in front, as they
+    /// are now. Empty: the desktop offers no element list.
+    pub elements: Mutex<Vec<elements::Element>>,
+    /// Local patch: native element actions, by element handle.
+    pub element_calls: Mutex<Vec<(u64, elements::ElementCall)>>,
 }
 
 /// Local patch: the wake-word pre-filter calls a paid remote model when a
@@ -300,6 +305,64 @@ impl DesktopBackend for Harness {
                 relinquishment_bound: std::time::Duration::from_millis(50),
             }),
         }
+    }
+
+    // Local patch: a fake accessibility tree. The list is whatever
+    // `elements` holds; reading one again returns its current state.
+    fn element_table(
+        &self,
+        _limits: elements::ElementLimits,
+    ) -> BoxFuture<'_, Option<elements::ElementTable>> {
+        Box::pin(async move {
+            let listed = self.elements.lock().unwrap().clone();
+            (!listed.is_empty()).then(|| elements::ElementTable {
+                app: "Editor".into(),
+                window: "Draft".into(),
+                elements: listed,
+                ..Default::default()
+            })
+        })
+    }
+
+    fn element_now(
+        &self,
+        recorded: elements::Element,
+    ) -> BoxFuture<'_, Result<Option<elements::Element>, DesktopError>> {
+        Box::pin(async move {
+            Ok(self
+                .elements
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|e| e.handle == recorded.handle)
+                .cloned())
+        })
+    }
+
+    fn element_call(
+        &self,
+        element: elements::Element,
+        call: elements::ElementCall,
+    ) -> BoxFuture<'_, Result<elements::ElementCallOutcome, DesktopError>> {
+        Box::pin(async move {
+            use elements::{ElementCall, ElementCallOutcome};
+            self.log("element");
+            let supported = match &call {
+                ElementCall::Press => element.actions.press,
+                ElementCall::ShowMenu => element.actions.show_menu,
+                ElementCall::Focus => true,
+                ElementCall::SetValue(_) => element.actions.settable_value,
+            };
+            self.element_calls
+                .lock()
+                .unwrap()
+                .push((element.handle, call));
+            Ok(if supported {
+                ElementCallOutcome::Done
+            } else {
+                ElementCallOutcome::Unsupported
+            })
+        })
     }
 }
 

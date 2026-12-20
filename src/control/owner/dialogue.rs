@@ -221,9 +221,19 @@ pub(super) struct Dialogue {
     held_back: VecDeque<Option<Result<BrainEvent, ModelError>>>,
     pub input: mpsc::Sender<BrainInput>,
     _cancel: tokio_util::sync::DropGuard,
+    /// Local patch: the element list that went with the latest screenshot
+    /// sent to the model; element numbers in its tool calls refer to it.
+    pub(super) elements: Option<Arc<crate::desktop::elements::ElementTable>>,
 }
 
 impl Dialogue {
+    /// Local patch: hold or release the model's output, and tell the brain,
+    /// which must not stream-dispatch steps while its output is held.
+    pub(super) fn set_held(&mut self, held: bool) {
+        self.held = held;
+        super::super::feed::hold(&self.authority.session_id, held);
+    }
+
     fn flush_memory(&mut self) {
         if let Some(epoch) = self.epoch
             && let Some(replacement) = self.memory_reload.take()
@@ -490,6 +500,7 @@ impl Dialogue {
     fn enqueue(&mut self, input: BrainInput, latest: Option<&Observation>, revision: u64) {
         self.pending_feedback.push_back(input);
         if let Some(observation) = latest {
+            self.note_elements(observation);
             self.frames.offer(observation, revision);
             self.pending_feedback.push_back(BrainInput::Observation {
                 observation: observation.clone(),
@@ -510,12 +521,21 @@ impl Dialogue {
         {
             return;
         }
+        self.note_elements(observation);
         self.frames.offer(observation, revision);
         self.pending_feedback.push_back(BrainInput::Observation {
             observation: observation.clone(),
             scene_revision: revision,
         });
         self.flush_input();
+    }
+
+    /// Local patch: a frame without a list (none was built) leaves the
+    /// previous list in force, as the model's conversation does.
+    fn note_elements(&mut self, observation: &Observation) {
+        if let Some(table) = crate::desktop::elements::for_frame(&observation.frame) {
+            self.elements = Some(table);
+        }
     }
 
     fn feedback_consumed(&self) -> bool {
@@ -1416,7 +1436,7 @@ impl Owner {
             if let Some(brain) = &mut self.dialogue
                 && !brain.dormant
             {
-                brain.held = true;
+                brain.set_held(true);
             }
             self.ahead = Some(command);
             self.ahead_final = true;
@@ -1484,7 +1504,7 @@ impl Owner {
         if let Some(brain) = &mut self.dialogue
             && !brain.dormant
         {
-            brain.held = true;
+            brain.set_held(true);
         }
         self.ahead = Some(command.clone());
         self.ahead_final = false;
@@ -1545,7 +1565,7 @@ impl Owner {
         self.objective_before = None;
         self.drops_in_a_row = 0;
         if let Some(brain) = &mut self.dialogue {
-            brain.held = false;
+            brain.set_held(false);
         }
         if let Some((_, task)) = &self.objective {
             let line = format!("user: {task}");
@@ -1619,7 +1639,7 @@ impl Owner {
         self.drops_in_a_row = 0;
         if ours {
             if let Some(brain) = &mut self.dialogue {
-                brain.held = false;
+                brain.set_held(false);
             }
             if trust == Trust::Likely
                 && let Some((_, task)) = &self.objective
@@ -1869,7 +1889,11 @@ and what the user is doing now say] {text}",
                     cues.send(HudCueKind::Phase(HudPhase::Thinking));
                 }
                 if work.desktop.capabilities().capture {
-                    work.capture(request).await?;
+                    // Local patch: a capture-stream frame when one is fresh.
+                    work.capture_fresh(request).await?;
+                    // Local patch: the first screenshot of a turn gets its
+                    // element list too.
+                    work.label_frame().await;
                 }
                 Ok(input)
             }
@@ -1900,14 +1924,16 @@ and what the user is doing now say] {text}",
         } else {
             self.dialogue = Some(self.open_brain());
         }
+        // Local patch: a speculative turn's request goes out now, but what
+        // the model sends back waits for the pre-filter's verdict. Set before
+        // the request goes out, so a held turn never streams its steps.
+        let holding = self.holding;
+        self.dialogue.as_mut().unwrap().set_held(holding);
         self.dialogue.as_mut().unwrap().enqueue(
             prompt,
             self.last.as_ref(),
             self.status.scene_revision,
         );
-        // Local patch: a speculative turn's request goes out now, but what
-        // the model sends back waits for the pre-filter's verdict.
-        self.dialogue.as_mut().unwrap().held = self.holding;
         // Local patch: words heard while this request was being prepared
         // follow it as the next user messages.
         let queued = std::mem::take(&mut self.queued_speech);
@@ -1942,6 +1968,9 @@ and what the user is doing now say] {text}",
             }
             item
         });
+        // Local patch: whether this session's brain may stream-dispatch.
+        super::super::feed::allow(&ctx.session_id, self.config.stream_dispatch);
+        super::super::feed::hold(&ctx.session_id, false);
         let events = self.models.brain.open(ctx, inputs.boxed());
         Dialogue {
             playing: None,
@@ -1966,6 +1995,7 @@ and what the user is doing now say] {text}",
             dormant: false,
             held: false,
             held_back: VecDeque::new(),
+            elements: None,
         }
     }
 
@@ -2473,7 +2503,7 @@ and what the user is doing now say] {text}",
                     // after the screen settled, and the model has been
                     // thinking since.
                     let mut work = self.work();
-                    let observation = work.capture(work.capture_request.clone()).await.ok();
+                    let observation = work.capture_fresh(work.capture_request.clone()).await.ok();
                     if let Some(observation) = &observation {
                         self.last = Some(observation.clone());
                     }

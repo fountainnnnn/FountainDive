@@ -39,7 +39,9 @@ pub(super) fn uses_frame_coordinates(update: &Update) -> bool {
             | Action::Stop
             | Action::Wait(_)
             | Action::Key { .. }
-            | Action::Text(_) => false,
+            | Action::Text(_)
+            // Local patch: elements are checked again live before acting.
+            | Action::Element { .. } => false,
         },
         Update::Block(block) => block
             .steps()
@@ -131,6 +133,7 @@ impl SafetyAdmission {
             Update::Ready(Action::Key { chord }) => format!("key {}", chord.join("+")),
             Update::Ready(Action::Text(text)) => format!("text of {} chars, newline {}", text.chars().count(), text.contains(['\n', '\r'])),
             Update::Ready(Action::Click { .. }) => "click".into(),
+            Update::Ready(Action::Element { action, .. }) => format!("element {}", action.name()),
             Update::SemanticAction { intent, .. } => format!("native {intent}"),
             Update::Block(_) => "action block".into(),
             _ => "other".into(),

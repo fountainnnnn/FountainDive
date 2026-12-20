@@ -2399,6 +2399,8 @@ async fn chat_finishes_one_executed_action_and_replays_the_real_result() {
                         | "click"
                         | "drag"
                         | "scroll"
+                        // Local patch: element steps can finish a request too.
+                        | "element"
                 );
                 assert_eq!(
                     schema["properties"]["finish_on_success"]["type"] == "boolean",

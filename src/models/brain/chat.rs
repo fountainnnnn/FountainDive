@@ -309,6 +309,39 @@ impl Codec for Protocol {
     fn text(reply: &Reply) -> &str {
         &reply.text
     }
+    // Local patch: streamed dispatch, on Chat Completions only.
+    fn received<'r>(
+        &self,
+        reply: &'r Reply,
+    ) -> Option<crate::models::exchange::dispatch::Received<'r>> {
+        use crate::models::exchange::dispatch::{Partial, Received};
+        matches!(self, Self::OpenAI { .. }).then(|| Received {
+            calls: reply
+                .calls
+                .values()
+                .map(|call| Partial {
+                    id: &call.id,
+                    name: &call.name,
+                    arguments: &call.arguments,
+                })
+                .collect(),
+            broken: reply.truncated || reply.protocol_error.is_some(),
+        })
+    }
+    fn salvage(&self, reply: &mut Reply, keep: usize, arguments: Option<String>) {
+        let indices: Vec<u64> = reply.calls.keys().copied().collect();
+        for index in indices.iter().skip(keep) {
+            reply.calls.remove(index);
+        }
+        if let Some(arguments) = arguments
+            && let Some(last) = keep.checked_sub(1).and_then(|i| indices.get(i))
+            && let Some(call) = reply.calls.get_mut(last)
+        {
+            call.arguments = arguments;
+        }
+        reply.truncated = false;
+        reply.protocol_error = None;
+    }
     fn finish(&self, reply: Reply, completed: bool, done: bool) -> Result<Assistant, ModelError> {
         if reply.truncated {
             return Err(ModelError::Protocol("Incomplete chat completion".into()));
