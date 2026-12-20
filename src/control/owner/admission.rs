@@ -73,6 +73,48 @@ pub(super) struct SafetyAdmission {
     /// speech without the wake word. Prompting an AI assistant then counts as
     /// sending, and whatever the send check cannot judge asks.
     pub overheard: bool,
+    /// Local patch: the window in front asks for a password, a sign-in or a
+    /// permission (it has a password field, or belongs to a system prompt).
+    pub auth_dialog: bool,
+}
+
+/// Local patch: system processes whose windows are authentication or
+/// permission prompts.
+const AUTH_APPS: [&str; 5] = [
+    "SecurityAgent",
+    "UserNotificationCenter",
+    "coreautha",
+    "CoreServicesUIAgent",
+    "universalAccessAuthWarn",
+];
+
+/// Local patch: whether the screen the model saw is such a dialog.
+pub(super) fn auth_dialog(observation: Option<&crate::desktop::Observation>) -> bool {
+    let Some(observation) = observation else {
+        return false;
+    };
+    let system = |app: &str| AUTH_APPS.iter().any(|known| app.eq_ignore_ascii_case(known));
+    let table = crate::desktop::elements::for_frame(&observation.frame);
+    observation
+        .active_window
+        .as_ref()
+        .and_then(|window| window.app.as_deref())
+        .is_some_and(system)
+        || table.is_some_and(|table| system(&table.app) || table.elements.iter().any(|e| e.secure))
+}
+
+/// Local patch: input that lands in the window in front (pointer, keys,
+/// typing, element actions, a paste), as opposed to opening other apps.
+fn into_front_window(update: &Update) -> bool {
+    match update {
+        Update::Ready(_) => gate::acts_on_desktop(update),
+        Update::Block(block) => block
+            .steps()
+            .iter()
+            .any(|step| into_front_window(&Update::Ready(step.clone().into()))),
+        Update::SemanticAction { intent, .. } => intent.eq_ignore_ascii_case("clipboard_paste"),
+        _ => false,
+    }
 }
 
 impl SafetyAdmission {
@@ -99,7 +141,18 @@ impl SafetyAdmission {
         if self.repeated {
             return Ok(AdmissionDecision::RepeatBlocked);
         }
-        let floor = if mode == ExecutionMode::StepConfirm {
+        // Local patch: password, sign-in and permission dialogs are the
+        // user's. On overheard speech nothing is done in them; on the user's
+        // own words every step in them waits for the user's Confirm click.
+        let auth = self.auth_dialog && into_front_window(update);
+        if auth && self.overheard {
+            return Ok(AdmissionDecision::Block(
+                "This dialog asks for a password, a sign-in or a permission: it is the user's. \
+                 Tell the user in a few words that it needs them; do not act in it."
+                    .into(),
+            ));
+        }
+        let floor = if mode == ExecutionMode::StepConfirm || auth {
             true
         } else if gate::single_backspace(update) {
             // Local patch: Backspace edits text; it never needs a confirmation.

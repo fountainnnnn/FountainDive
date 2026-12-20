@@ -7149,7 +7149,7 @@ async fn a_dropped_utterance_cancels_its_speculative_request_without_a_trace() {
     let recorder = Recorder::listening(false);
     let io = &recorder.io;
     let control = wake_control(&recorder).await;
-    recorder.recognition.push(Ok(Final("so #drop".into())));
+    recorder.recognition.push(Ok(Final("So #drop".into())));
     // The request is out before the verdict (the scripted filter takes 300 ms).
     until_inputs(io, 2).await;
     let (ctx, events) = io.brains.lock().unwrap()[0].clone();
@@ -7181,7 +7181,7 @@ async fn a_passing_utterance_keeps_its_request_and_acts_only_after_the_verdict()
     let control = wake_control(&recorder).await;
     recorder
         .recognition
-        .push(Ok(Final("type hello in the chat #pass".into())));
+        .push(Ok(Final("Type hello in the chat #pass".into())));
     until_inputs(io, 2).await;
     let (ctx, events) = io.brains.lock().unwrap()[0].clone();
     events
@@ -7195,7 +7195,7 @@ async fn a_passing_utterance_keeps_its_request_and_acts_only_after_the_verdict()
     // Local patch: the request carries the label of a likely request, which
     // the model is told to act on.
     let heard = spoken(io).remove(0);
-    assert!(heard.starts_with("[The user, speaking without your name;"), "{heard}");
+    assert!(heard.starts_with(LIKELY_LABEL), "{heard}");
     timeout(Duration::from_secs(2), async {
         while io.applied.lock().unwrap().is_empty() {
             tokio::task::yield_now().await;
@@ -7208,17 +7208,18 @@ async fn a_passing_utterance_keeps_its_request_and_acts_only_after_the_verdict()
     control.stop().await.unwrap();
 }
 
-/// Local patch: in a noisy room, after several drops in a row, speech waits
-/// for the filter again instead of paying for requests that get thrown away;
-/// one utterance that passes turns speculation back on.
+/// Local patch: in a noisy room speech waits for the filter again instead
+/// of paying for requests that get thrown away: after two drops the room
+/// counts as in conversation and speculation stops; the wake word quiets the
+/// room and turns it back on.
 #[tokio::test]
-async fn speculation_backs_off_after_consecutive_drops() {
+async fn speculation_stops_while_people_nearby_talk_and_resumes_after_the_wake_word() {
     use fountaindive::models::SpeechEvent::*;
     let recorder = Recorder::listening(false);
     let io = &recorder.io;
     let control = wake_control(&recorder).await;
-    for round in 1..=3 {
-        recorder.recognition.push(Ok(Final(format!("the #drop {round}"))));
+    for round in 1..=2 {
+        recorder.recognition.push(Ok(Final(format!("The #drop {round}"))));
         until_brains(io, round).await;
         let ctx = io.brains.lock().unwrap()[round - 1].0.clone();
         timeout(Duration::from_secs(2), ctx.cancellation_token.cancelled())
@@ -7226,21 +7227,30 @@ async fn speculation_backs_off_after_consecutive_drops() {
             .unwrap();
         until_state(&control, SessionState::Listening).await;
     }
-    recorder.recognition.push(Ok(Final("bye #drop".into())));
+    recorder.recognition.push(Ok(Final("Bye #drop".into())));
     tokio::time::sleep(Duration::from_millis(600)).await;
-    assert_eq!(io.brains.lock().unwrap().len(), 3, "kept speculating in a noisy room");
+    assert_eq!(io.brains.lock().unwrap().len(), 2, "kept speculating in a noisy room");
     recorder
         .recognition
-        .push(Ok(Final("open the calendar #pass".into())));
+        .push(Ok(Final("Open the calendar #pass".into())));
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(io.brains.lock().unwrap().len(), 3, "did not wait for the filter");
+    assert_eq!(io.brains.lock().unwrap().len(), 2, "did not wait for the filter");
+    until_brains(io, 3).await;
+    io.brains.lock().unwrap()[2]
+        .1
+        .unbounded_send(BrainEvent::Finished)
+        .unwrap();
+    until_state(&control, SessionState::Listening).await;
+    recorder
+        .recognition
+        .push(Ok(Final("Dive, what time is it".into())));
     until_brains(io, 4).await;
     io.brains.lock().unwrap()[3]
         .1
         .unbounded_send(BrainEvent::Finished)
         .unwrap();
     until_state(&control, SessionState::Listening).await;
-    recorder.recognition.push(Ok(Final("so #drop".into())));
+    recorder.recognition.push(Ok(Final("So #drop".into())));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(io.brains.lock().unwrap().len(), 5, "speculation did not resume");
     control.stop().await.unwrap();
@@ -7257,10 +7267,10 @@ async fn an_unsure_verdict_replaces_the_speculative_request_with_a_cautious_one(
     let control = wake_control(&recorder).await;
     recorder
         .recognition
-        .push(Ok(Final("maybe the notes #unsure".into())));
+        .push(Ok(Final("Maybe the notes #unsure".into())));
     until_inputs(io, 2).await;
     let (first, events) = io.brains.lock().unwrap()[0].clone();
-    assert!(spoken(io)[0].starts_with("[The user, speaking without your name;"));
+    assert!(spoken(io)[0].starts_with(LIKELY_LABEL));
     events
         .unbounded_send(BrainEvent::Update {
             envelope: envelope(&control.status().await.unwrap()),
@@ -7271,7 +7281,7 @@ async fn an_unsure_verdict_replaces_the_speculative_request_with_a_cautious_one(
         .await
         .expect("the likely-labelled request was not replaced");
     until_brains(io, 2).await;
-    let again = until_spoken(io, "maybe the notes #unsure").await;
+    let again = until_spoken(io, "Maybe the notes #unsure").await;
     assert!(again.starts_with(OVERHEARD), "{again}");
     assert!(io.applied.lock().unwrap().is_empty());
     control.stop().await.unwrap();
@@ -7401,7 +7411,7 @@ async fn partial_speculation_without_the_wake_word_waits_for_the_filter() {
     let recorder = Recorder::listening(false);
     let io = &recorder.io;
     let control = wake_control(&recorder).await;
-    push_partials(&recorder, &["open the notes #pass", "open the notes #pass"]).await;
+    push_partials(&recorder, &["Open the notes #pass", "Open the notes #pass"]).await;
     until_inputs(io, 2).await;
     queue_brain_text(io, 0, &control.status().await.unwrap(), "notes");
     recorder
@@ -7416,7 +7426,7 @@ async fn partial_speculation_without_the_wake_word_waits_for_the_filter() {
     let recorder = Recorder::listening(false);
     let io = &recorder.io;
     let control = wake_control(&recorder).await;
-    push_partials(&recorder, &["so the meeting #drop", "so the meeting #drop"]).await;
+    push_partials(&recorder, &["So the meeting #drop", "So the meeting #drop"]).await;
     until_inputs(io, 2).await;
     queue_brain_text(io, 0, &control.status().await.unwrap(), "chatter");
     let (ctx, _) = io.brains.lock().unwrap()[0].clone();
@@ -7433,4 +7443,230 @@ async fn partial_speculation_without_the_wake_word_waits_for_the_filter() {
     assert!(!running_pill_shown(io));
     assert_eq!(control.status().await.unwrap().state, SessionState::Listening);
     control.stop().await.unwrap();
+}
+
+/// Local patch: a wake phrase misheard past recognition ("Hey, Dot.") is not
+/// dropped as media: the words after it reach the request filter and then
+/// the model, still untrusted, so a send in that turn asks first.
+#[tokio::test]
+async fn a_possible_wake_phrase_reaches_the_filter_while_media_plays_but_stays_untrusted() {
+    use fountaindive::models::SpeechEvent::*;
+    let (recorder, control) = wake_listener().await;
+    let io = &recorder.io;
+    *io.front_app.lock().unwrap() = Some("Claude".into());
+    io.media(true, Duration::ZERO);
+    recorder
+        .recognition
+        .push(Ok(Final("Hey, Dot. What's two plus two?".into())));
+    until_inputs(io, 2).await;
+    let heard = said(io);
+    assert_eq!(heard.len(), 1, "{heard:?}");
+    assert!(
+        heard[0].starts_with("[Said near the Mac without your name") && heard[0].ends_with("] What's two plus two?"),
+        "{heard:?}"
+    );
+    queue_brain_update(io, &control, press_return()).await;
+    until_state(&control, SessionState::Reviewing).await;
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+/// Local patch: when the filter passes the words after a possible wake
+/// phrase, they reach the model labelled as the user's likely request.
+#[tokio::test]
+async fn a_possible_wake_phrase_passed_by_the_filter_reaches_the_model() {
+    use fountaindive::models::SpeechEvent::*;
+    let (recorder, _control) = wake_listener().await;
+    let io = &recorder.io;
+    io.media(true, Duration::ZERO);
+    recorder
+        .recognition
+        .push(Ok(Final("Hey dog, what's ten times ten #pass?".into())));
+    until_inputs(io, 2).await;
+    let heard = said(io);
+    assert!(
+        heard[0].starts_with(LIKELY_LABEL)
+            && heard[0].ends_with("] What's ten times ten #pass?"),
+        "{heard:?}"
+    );
+}
+
+/// Local patch: greetings to people keep the media rule, and muting closes
+/// the recognizer, so a possible wake phrase cannot unmute Dive.
+#[tokio::test]
+async fn greetings_to_people_stay_ignored_while_media_plays_and_mute_holds() {
+    use fountaindive::models::SpeechEvent::*;
+    let (recorder, control) = wake_listener().await;
+    let io = &recorder.io;
+    io.media(true, Duration::ZERO);
+    for heard in [
+        "Hey guys, look at this",
+        "Hey mom, dinner's ready",
+        "Hey there, how are you",
+        "Hey Siri, set a timer",
+        "Hey David, come here",
+    ] {
+        recorder.recognition.push(Ok(Final(heard.into())));
+    }
+    recorder
+        .recognition
+        .push(Ok(Final("Dive, what is on screen".into())));
+    until_inputs(io, 2).await;
+    assert_eq!(said(io), ["what is on screen"]);
+    // Muted, the recognizer is closed, so no speech (a possible wake phrase
+    // included) can unmute Dive; only the wake word path is ever trusted.
+    control.set_muted(true).await.unwrap();
+    let token = recorder.microphone.lock().unwrap().clone().unwrap();
+    timeout(Duration::from_secs(2), token.cancelled()).await.unwrap();
+    control.stop().await.unwrap();
+}
+
+/// Local patch: the label of speech without the wake word that reads like a
+/// request: evidence, not a verdict.
+const LIKELY_LABEL: &str =
+    "[Said near the Mac without your name; it reads like an instruction to a computer assistant]";
+const CONVERSATION_LABEL: &str =
+    "[Said near the Mac without your name, during what sounds like a conversation between people";
+
+fn last_brain(io: &Harness) -> futures::channel::mpsc::UnboundedSender<BrainEvent> {
+    io.brains.lock().unwrap().last().unwrap().1.clone()
+}
+
+/// Local patch: speech the filter dropped twice in a short while means
+/// people nearby are talking to each other. The bar rises (an unsure score
+/// is dropped) and what still reaches the model says so. The wake word quiets
+/// the room again.
+#[tokio::test]
+async fn people_talking_nearby_raise_the_bar_until_the_user_addresses_dive() {
+    use fountaindive::models::SpeechEvent::*;
+    let (recorder, _control) = wake_listener().await;
+    let io = &recorder.io;
+    for line in ["so the plan for friday #drop", "and the tickets are booked #drop"] {
+        recorder.recognition.push(Ok(Final(line.into())));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(io.brains.lock().unwrap().is_empty());
+    // A borderline score that would reach the model in a quiet room.
+    recorder
+        .recognition
+        .push(Ok(Final("Maybe the calendar #unsure".into())));
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(io.brains.lock().unwrap().is_empty(), "the bar did not rise");
+    recorder
+        .recognition
+        .push(Ok(Final("Shall we order the pizza now?".into())));
+    let heard = until_spoken(io, "pizza").await;
+    assert!(heard.starts_with(CONVERSATION_LABEL), "{heard}");
+    last_brain(io).unbounded_send(BrainEvent::Finished).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    recorder
+        .recognition
+        .push(Ok(Final("Dive, what time is it".into())));
+    until_spoken(io, "what time is it").await;
+    last_brain(io).unbounded_send(BrainEvent::Finished).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    recorder
+        .recognition
+        .push(Ok(Final("Shall we order the curry now?".into())));
+    let heard = until_spoken(io, "curry").await;
+    assert!(heard.starts_with(OVERHEARD), "{heard}");
+}
+
+/// Local patch: the label says what the words show: a clean request, or one
+/// that starts mid-sentence (endpointing cut into someone's talk).
+#[tokio::test]
+async fn the_label_states_the_evidence_in_the_words() {
+    use fountaindive::models::SpeechEvent::*;
+    let (recorder, _control) = wake_listener().await;
+    let io = &recorder.io;
+    recorder
+        .recognition
+        .push(Ok(Final("open the calendar #pass".into())));
+    let heard = until_spoken(io, "open the calendar").await;
+    assert!(
+        heard.starts_with(
+            "[Said near the Mac without your name; it may be someone else, a video or music; it starts mid-sentence]"
+        ),
+        "{heard}"
+    );
+}
+
+/// Local patch: right after Dive did something the user asked for, the user
+/// is talking to Dive: a follow-up without the wake word keeps its plain
+/// label even if other speech was dropped meanwhile.
+#[tokio::test]
+async fn a_follow_up_after_a_task_for_the_user_is_not_treated_as_room_talk() {
+    use fountaindive::models::SpeechEvent::*;
+    let (recorder, control) = wake_listener().await;
+    let io = &recorder.io;
+    recorder
+        .recognition
+        .push(Ok(Final("Dive, write shopping in this note".into())));
+    until_inputs(io, 2).await;
+    queue_brain_update(io, &control, Update::Ready(Action::Text("Shopping".into()))).await;
+    for _ in 0..2 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        last_brain(io).unbounded_send(BrainEvent::Finished).unwrap();
+    }
+    until_state(&control, SessionState::Listening).await;
+    for line in ["so the plan for friday #drop", "and the tickets are booked #drop"] {
+        recorder.recognition.push(Ok(Final(line.into())));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    recorder
+        .recognition
+        .push(Ok(Final("Now make it bold #pass.".into())));
+    let heard = until_spoken(io, "make it bold").await;
+    assert!(heard.starts_with(LIKELY_LABEL), "{heard}");
+}
+
+/// Local patch: a sign-in dialog (a password field in the window in front)
+/// is the user's. On overheard speech nothing is done in it.
+#[tokio::test]
+async fn an_overheard_turn_cannot_act_in_a_sign_in_dialog() {
+    use fountaindive::desktop::{
+        Rect,
+        elements::{Element, ElementActions},
+    };
+    use fountaindive::models::SpeechEvent::*;
+    let (recorder, control) = wake_listener().await;
+    let io = &recorder.io;
+    let field = |number: u32, role: &str, label: &str, secure: bool| Element {
+        number,
+        handle: 100 + u64::from(number),
+        role: role.into(),
+        label: label.into(),
+        frame: Rect { x: 100, y: 100 + 30 * number as i32, width: 80, height: 20 },
+        secure,
+        actions: ElementActions { press: role == "button", ..Default::default() },
+        ..Default::default()
+    };
+    *io.elements.lock().unwrap() = vec![
+        field(1, "text field", "Email", false),
+        field(2, "text field", "Password", true),
+        field(3, "button", "Sign In", false),
+    ];
+    recorder
+        .recognition
+        .push(Ok(Final("Sign in to the account".into())));
+    until_inputs(io, 2).await;
+    let result = queue_brain_update(
+        io,
+        &control,
+        Update::Ready(Action::Element {
+            number: 3,
+            action: ElementVerb::Press,
+            text: None,
+            element: None,
+        }),
+    )
+    .await;
+    let _ = result;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let refused = io.brain_inputs.lock().unwrap().iter().any(|input| matches!(input,
+        BrainInput::ToolResult { result: ResultMsg::Failed(reason), .. } if reason.contains("the user's")));
+    assert!(refused, "{:?}", io.brain_inputs.lock().unwrap());
+    assert!(io.element_calls.lock().unwrap().is_empty());
+    assert!(io.applied.lock().unwrap().is_empty());
+    assert_ne!(control.status().await.unwrap().state, SessionState::Reviewing);
 }

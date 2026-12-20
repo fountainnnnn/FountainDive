@@ -219,6 +219,16 @@ pub(super) struct Owner {
     /// Local patch: the turn, or the latest words steering it, came from
     /// speech without the wake word, so its sends ask first (see admission).
     pub(super) overheard_turn: bool,
+    /// Local patch: when recent speech without the wake word was not for
+    /// Dive (dropped by the filter, or left unanswered by the model).
+    room: VecDeque<std::time::Instant>,
+    /// Local patch: the user was evidently talking to Dive until then (a
+    /// task they asked for acted or answered).
+    engaged_until: Option<std::time::Instant>,
+    /// Local patch: the current turn was started by the user's own words.
+    user_turn: bool,
+    /// Local patch: the model's last reply showed something.
+    said_something: bool,
     pub(super) last_finish: Option<std::time::Instant>,
     /// Local patch: the model is doing an ongoing job over what it hears
     /// (it said so with the listening marker); nearby speech goes to it.
@@ -384,6 +394,10 @@ impl Owner {
             task_steps: 0,
             typed_in_task: false,
             overheard_turn: false,
+            room: VecDeque::new(),
+            engaged_until: None,
+            user_turn: false,
+            said_something: false,
             last_finish: None,
             interpreting: false,
             reply_buf: String::new(),
@@ -1900,6 +1914,7 @@ impl Owner {
                 || self.client_observation.is_some(),
             typed: self.typed_in_task,
             overheard: self.overheard_turn && reply.tool.is_some(),
+            auth_dialog: reply.tool.is_some() && admission::auth_dialog(self.last.as_ref()),
         };
         if gate::types_text(&update) {
             self.typed_in_task = true;

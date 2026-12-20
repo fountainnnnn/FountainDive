@@ -89,7 +89,14 @@ pub(super) enum Trust {
 /// Local patch: labels for speech heard without the wake word. They tell
 /// the model how the words reached it; RULES says what to do with each.
 const SAID_PROBABLY: &str =
-    "[The user, speaking without your name; the request check judged it meant for you]";
+    "[Said near the Mac without your name; it reads like an instruction to a computer assistant]";
+/// Local patch: people nearby have been talking to each other.
+const SAID_IN_CONVERSATION: &str = "[Said near the Mac without your name, during what sounds like a conversation between people; act only if it is plainly an instruction to you]";
+/// Local patch: how long not-for-Dive speech keeps the room "in
+/// conversation", and how long a task for the user keeps them "talking to
+/// Dive".
+const ROOM_WINDOW: std::time::Duration = std::time::Duration::from_secs(40);
+const ENGAGED_FOR: std::time::Duration = std::time::Duration::from_secs(30);
 const SAID_MAYBE: &str =
     "[Said near the Mac without your name; it may be someone else, a video or music]";
 const HEARD_NEARBY: &str = "[Heard near the Mac]";
@@ -714,6 +721,35 @@ fn dictation(text: &str) -> Option<&str> {
 
 /// Local patch: words compared across transcripts: case, punctuation and
 /// spacing do not count.
+/// Local patch: signs in the words themselves that speech was not said to
+/// Dive, for its label. A transcript that starts mid-sentence (endpointing
+/// cut into someone's talk: whisper capitalises a sentence it heard begin)
+/// or that runs several sentences together (a stretch of conversation).
+fn speech_evidence(text: &str) -> Vec<&'static str> {
+    let mut notes = Vec::new();
+    if text.chars().find(|c| c.is_alphabetic()).is_some_and(char::is_lowercase) {
+        notes.push("it starts mid-sentence");
+    }
+    let ends = text
+        .trim()
+        .char_indices()
+        .filter(|&(i, c)| {
+            matches!(c, '.' | '?' | '!')
+                && text.trim()[i + 1..].chars().next().is_none_or(char::is_whitespace)
+        })
+        .count();
+    if ends >= 3 {
+        notes.push("several sentences run together");
+    }
+    notes
+}
+
+/// Local patch: a label that leaves the model to judge who was spoken to.
+fn cautious(words: &str) -> bool {
+    words.starts_with(&SAID_MAYBE[..SAID_MAYBE.len() - 1])
+        || words.starts_with(&SAID_IN_CONVERSATION[..SAID_IN_CONVERSATION.len() - 1])
+}
+
 fn speech_key(text: &str) -> String {
     text.split(|c: char| !c.is_alphanumeric() && c != '\'')
         .filter(|w| !w.is_empty())
@@ -817,14 +853,26 @@ impl<'a> RememberIntent<'a> {
 /// the assistant for something; only a confident "no" is dropped, to save a
 /// brain call. It runs off the owner loop. A missing key, any failure, or
 /// FOUNTAINDIVE_REQUEST_FILTER=off lets the speech through as unsure.
-fn request_filter(text: String, conversation: String) -> BoxFuture<'static, (String, Trust)> {
+fn request_filter(
+    text: String,
+    conversation: String,
+    in_room: bool,
+) -> BoxFuture<'static, (String, Trust)> {
     // Measured 2026-12-20 on 20 phrases: real requests scored >= 0.50, filler
     // ("The", "Thank you.", "Bye.") 0.14-0.38 with conversation context.
     const DROP_BELOW: f64 = 0.40;
     const LIKELY_FROM: f64 = 0.5;
     Box::pin(async move {
-        let trust = match request_score(&text, &conversation).await {
-            Some(p) if p < DROP_BELOW => Trust::NotForDive,
+        // Local patch: while people nearby talk to each other the bar rises:
+        // only speech that reads clearly as a request reaches the model.
+        let room = if in_room {
+            "people nearby have been talking to each other; recent speech was not said to the assistant"
+        } else {
+            "no conversation between people heard recently"
+        };
+        let drop_below = if in_room { LIKELY_FROM } else { DROP_BELOW };
+        let trust = match request_score(&text, &conversation, room).await {
+            Some(p) if p < drop_below => Trust::NotForDive,
             Some(p) if p >= LIKELY_FROM => Trust::Likely,
             _ => Trust::Unsure,
         };
@@ -855,7 +903,7 @@ fn filter_key() -> Option<&'static String> {
     .as_ref()
 }
 
-async fn request_score(text: &str, conversation: &str) -> Option<f64> {
+async fn request_score(text: &str, conversation: &str, room: &str) -> Option<f64> {
     let setting = std::env::var_os("FOUNTAINDIVE_REQUEST_FILTER");
     if setting.as_ref().is_some_and(|v| v == "off") {
         return None;
@@ -879,14 +927,17 @@ async fn request_score(text: &str, conversation: &str) -> Option<f64> {
     let key = filter_key()?;
     let body = serde_json::json!({
         "model": "typesafe/jev-1.14",
-        "state": {"heard": text, "conversation": conversation},
+        "state": {"heard": text, "conversation": conversation, "room": room},
         "questions": {"request": {"type": "noul", "instructions":
-            "The speech in heard is directed at a computer assistant and asks it to do something on \
-             the computer, look something up, or answer a question for the speaker; or it corrects, \
-             confirms, continues or stops something the assistant did. conversation holds the latest \
+            "heard is speech picked up by the microphone of a computer that has a voice assistant. \
+             Answer whether the speaker said it to the assistant, as an instruction or question for \
+             the computer: about this computer, its screen, apps, files, the web, or a self-contained \
+             thing to do or answer. Speech said to another person in the room or on a phone, talk \
+             about shared plans, people or things ('did you see...', 'I think the meeting moved...'), \
+             opinions, replies to someone else, sentence fragments, and audio from a video or song \
+             are not, even when an assistant could act on them. conversation holds the latest \
              exchange between the user and the assistant, if any: a follow-up or correction to it is \
-             a request. Remarks, opinions, small talk, talk with another person, audio from a video \
-             or song, and filler are not."}}
+             said to the assistant. room says whether people nearby have been talking to each other."}}
     });
     let started = std::time::Instant::now();
     let reply = reqwest::Client::new()
@@ -960,6 +1011,38 @@ fn word_spans(text: &str) -> Vec<(usize, usize)> {
         spans.push((s, text.len()));
     }
     spans
+}
+
+/// Local patch: "Hey Dot, what's two plus two?" — the shape of a wake phrase
+/// whose name whisper misheard beyond what `sounds_like` accepts. The
+/// utterance must start with a greeting, then one short word (2–4 letters,
+/// one vowel group) opening with d or t like the wake name, then a pause
+/// (punctuation), then at least two more words. Such speech is not trusted
+/// as said to Dive, but it is not discarded as media either: it goes to the
+/// request filter like other speech without the wake word, without the
+/// "Hey X,". Returns that command.
+fn possible_wake(text: &str) -> Option<&str> {
+    let spans = word_spans(text);
+    let [(g0, g1), (w0, w1), (n0, _), _, ..] = spans[..] else {
+        return None;
+    };
+    let greeting = text[g0..g1].to_lowercase();
+    let word = text[w0..w1].to_lowercase();
+    let vowels = |c: char| "aeiouy".contains(c);
+    let groups = word
+        .chars()
+        .zip(std::iter::once(' ').chain(word.chars()))
+        .filter(|&(c, prev)| vowels(c) && !vowels(prev))
+        .count();
+    let pause = text[w1..n0].chars().any(|c| ",.!?;:…-".contains(c));
+    (GREETINGS.contains(&greeting.as_str())
+        && text[..g0].trim().is_empty()
+        && (2..=4).contains(&word.len())
+        && word.chars().all(|c| c.is_ascii_lowercase())
+        && matches!(word.chars().next(), Some('d' | 't'))
+        && groups == 1
+        && pause)
+        .then(|| command_after(&text[w1..]))
 }
 
 /// Local patch: where the last wake phrase in the utterance ends. Whisper
@@ -1265,14 +1348,55 @@ impl Owner {
 
     /// Local patch: how heard words are put to the model.
     fn frame(&self, text: &str, trust: Trust) -> String {
-        match trust {
-            Trust::Addressed => text.to_owned(),
-            _ if self.interpreting => format!("{HEARD_NEARBY} {text}"),
-            Trust::Likely => format!("{SAID_PROBABLY} {text}"),
-            Trust::Unsure | Trust::NotForDive | Trust::MediaPlaying => {
-                format!("{SAID_MAYBE} {text}")
-            }
+        if trust == Trust::Addressed {
+            return text.to_owned();
         }
+        if self.interpreting {
+            return format!("{HEARD_NEARBY} {text}");
+        }
+        let notes = speech_evidence(text);
+        let base = if self.in_conversation() {
+            SAID_IN_CONVERSATION
+        } else if trust == Trust::Likely && notes.is_empty() {
+            return format!("{SAID_PROBABLY} {text}");
+        } else {
+            SAID_MAYBE
+        };
+        if notes.is_empty() {
+            return format!("{base} {text}");
+        }
+        format!("{}; {}] {text}", &base[..base.len() - 1], notes.join("; "))
+    }
+
+    /// Local patch: speech without the wake word that was not for Dive.
+    fn room_missed(&mut self) {
+        let now = std::time::Instant::now();
+        self.room.retain(|at| now.duration_since(*at) < ROOM_WINDOW);
+        self.room.push_back(now);
+    }
+
+    /// Local patch: the user is evidently talking to Dive: a task they asked
+    /// for is under way or acted a moment ago.
+    fn engaged(&self) -> bool {
+        self.engaged_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+            || (matches!(self.status.state, Running | Reviewing)
+                && self.user_turn
+                && !self.filler_turn)
+    }
+
+    /// Local patch: people near the Mac are talking to each other: recent
+    /// speech without the wake word was not for Dive, at least twice, and
+    /// the user is not in the middle of something with Dive. The bar for the
+    /// next such speech rises, and the model is told.
+    pub(super) fn in_conversation(&self) -> bool {
+        !self.engaged()
+            && self
+                .room
+                .iter()
+                .filter(|at| at.elapsed() < ROOM_WINDOW)
+                .count()
+                >= 2
     }
 
     /// Local patch: a model turn is under way and can take a new user
@@ -1332,6 +1456,17 @@ impl Owner {
         // marks words as surely the user's. Anything else starting or steering
         // the turn makes its sends ask first, prompts to AI apps included.
         self.overheard_turn = !(trust == Trust::Addressed && self.config.wake_enabled);
+        // Local patch: whose words start this turn. The wake word (or no wake
+        // word configured) quiets the room; speech without it counts as the
+        // user's only when it reads like a request, cleanly, outside a
+        // conversation between people.
+        if trust == Trust::Addressed {
+            self.room.clear();
+        }
+        self.user_turn = trust == Trust::Addressed
+            || (trust == Trust::Likely
+                && !self.in_conversation()
+                && speech_evidence(text.trim()).is_empty());
         // Dictation types the original ASR slice, so only the copies shown
         // to the model are trimmed.
         let said = text.trim().to_owned();
@@ -1415,6 +1550,9 @@ impl Owner {
             || (self.desktop.capabilities().capture && instant::parse(&command).is_some());
         if self.drops_in_a_row >= BACK_OFF_AFTER
             || !filter_will_score(&command)
+            // Local patch: the speculative label presumes a clean request.
+            || self.in_conversation()
+            || !speech_evidence(&command).is_empty()
             || local
             || self.muted
             || self.ahead.is_some()
@@ -1481,6 +1619,8 @@ impl Owner {
                 && (!self.awake()
                     || self.media_playing()
                     || self.drops_in_a_row >= BACK_OFF_AFTER
+                    || self.in_conversation()
+                    || !speech_evidence(&command).is_empty()
                     || !filter_will_score(&command)))
             || (self.voice_grant.is_none() && self.authority.current_owner().is_some())
         {
@@ -1513,7 +1653,7 @@ impl Owner {
         self.objective_before = Some(objective);
         if !named {
             self.partial_screens.push(command.clone());
-            let filter = request_filter(command, self.filter_context());
+            let filter = request_filter(command, self.filter_context(), self.in_conversation());
             if let Some(mic) = self.speech.as_mut() {
                 mic.screening.push_back(filter);
             }
@@ -1597,6 +1737,7 @@ impl Owner {
             if trust == Trust::NotForDive {
                 tracing::warn!("Ignored speech that was not for Dive");
                 self.drops_in_a_row = self.drops_in_a_row.saturating_add(1);
+                self.room_missed();
             } else {
                 self.drops_in_a_row = 0;
                 self.deliver(command.to_owned(), trust).await;
@@ -1614,6 +1755,7 @@ impl Owner {
         if trust != Trust::Likely {
             if trust == Trust::NotForDive {
                 self.drops_in_a_row = self.drops_in_a_row.saturating_add(1);
+                self.room_missed();
             } else {
                 self.drops_in_a_row = 0;
             }
@@ -1794,6 +1936,8 @@ impl Owner {
             CommandOrigin::CommittedSpeech | CommandOrigin::ProvisionalSpeech
         ) {
             self.overheard_turn = false;
+            self.user_turn = true;
+            self.room.clear();
         }
         self.command_acted = false;
         let reply = match reply {
@@ -2284,6 +2428,7 @@ and what the user is doing now say] {text}",
         if matches!(event, BrainEvent::Finished) {
             let reply = self.reply_buf.trim().to_owned();
             self.reply_buf.clear();
+            self.said_something = shown_reply(&reply).is_some();
             // Each model response starts a fresh status line.
             self.status_line.clear();
             // Local patch: the model itself says when an ongoing job over
@@ -2463,7 +2608,7 @@ and what the user is doing now say] {text}",
                 // rather than trusting that the stream will get to them.
                 if live && !self.owed.is_empty() {
                     let owed = std::mem::take(&mut self.owed);
-                    let unsure = owed.iter().all(|words| words.starts_with(SAID_MAYBE));
+                    let unsure = owed.iter().all(|words| cautious(words));
                     tracing::warn!("The turn ended without answering newer words: asking about them now");
                     self.unsure_next = unsure;
                     self.command(CommandOrigin::CommittedSpeech, owed.join("\n"), None)
@@ -2522,6 +2667,15 @@ and what the user is doing now say] {text}",
                     let brain = self.dialogue.as_mut().unwrap();
                     brain.enqueue(BrainInput::Text(check), observation.as_ref(), revision);
                     return;
+                }
+                // Local patch: an overheard turn the model left alone is the
+                // room talking; a task the user asked for keeps them engaged.
+                if !self.holding {
+                    if self.overheard_turn && self.task_steps == 0 && !self.said_something {
+                        self.room_missed();
+                    } else if self.user_turn && (self.task_steps > 0 || self.said_something) {
+                        self.engaged_until = Some(std::time::Instant::now() + ENGAGED_FOR);
+                    }
                 }
                 let brain = self.dialogue.as_mut().unwrap();
                 if brain.dormant && brain.eof {
@@ -3025,6 +3179,7 @@ impl Owner {
                 if trust == Trust::NotForDive {
                     tracing::warn!("Ignored speech that was not for Dive");
                     self.drops_in_a_row = self.drops_in_a_row.saturating_add(1);
+                    self.room_missed();
                     self.clear_heard();
                     return;
                 }
@@ -3222,10 +3377,21 @@ impl Owner {
                     self.deliver(command, Trust::Addressed).await;
                 } else if self.interpreting {
                     self.deliver(command, Trust::Unsure).await;
-                } else if self.media_playing() {
+                } else if self.media_playing() && possible_wake(&text).is_none() {
                     self.deliver(command, Trust::MediaPlaying).await;
                 } else {
-                    let filter = request_filter(command.clone(), self.filter_context());
+                    // A probably misheard "Hey Dive," is left out of the words
+                    // judged and sent; the speech stays untrusted.
+                    // Whisper writes the words after "Hey X," in lower case;
+                    // they still begin the user's sentence.
+                    let command = possible_wake(&text).map_or(command, |rest| {
+                        let mut chars = rest.chars();
+                        chars.next().map_or_else(String::new, |first| {
+                            first.to_uppercase().chain(chars).collect()
+                        })
+                    });
+                    let filter =
+                        request_filter(command.clone(), self.filter_context(), self.in_conversation());
                     self.speech.as_mut().unwrap().screening.push_back(filter);
                     self.speculate(command).await;
                 }

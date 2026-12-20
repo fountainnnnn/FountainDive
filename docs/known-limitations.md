@@ -24,6 +24,7 @@ If you hit something that is not here, open an issue with the output of `fountai
 
 - **Noisy rooms.** In our tests local whisper coped with background chatter, but two cases are still weak: a command spoken at the same volume as two other voices, and a command over loud music in the room. Very quiet, muffled audio still has a high word error rate (32% in our test).
 - **Wake word while other apps play sound.** While another app is playing audio, and for two seconds after, speech without "Hey Dive" is treated as that audio. This check needs macOS 14.2 or later. On older versions it reports nothing, and speech is handled as before.
+- **Telling the user from people nearby.** Without the wake word, FountainDive judges from the words whether they were said to it, helped by a fast request check and by how recent speech went: after two utterances that were not for it within 40 s, the room counts as in conversation and only clear requests get through until you say "Hey Dive", type, or the room goes quiet. A short request said in the middle of other people's conversation can therefore be ignored; say "Hey Dive" then. It does not identify voices.
 - **English only.** The launcher starts the local whisper server with English set.
 - **A large download.** The speech model is about 550 MB and is downloaded on first launch.
 - **Speech runs on your Mac.** The local whisper server uses six threads and took 0.5 to 0.9 s per sentence in our tests. Speed on older or Intel Macs has not been measured.

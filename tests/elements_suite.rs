@@ -644,3 +644,36 @@ async fn a_number_from_the_models_screenshot_still_counts_when_a_newer_list_is_i
         [(101, ElementCall::Press), (104, ElementCall::Press)]
     );
 }
+
+/// Local patch: a sign-in dialog (a password field in the window in front)
+/// is the user's: on the user's own typed request every step in it still
+/// waits for the user's Confirm click.
+#[tokio::test]
+async fn steps_in_a_sign_in_dialog_wait_for_the_users_confirmation() {
+    let mut password = element(2, "text field", "Password", 100, 80);
+    password.secure = true;
+    let (io, control) = turn(vec![
+        element(1, "text field", "Email", 100, 40),
+        password,
+        element(3, "button", "Sign In", 100, 120),
+    ])
+    .await;
+    send_to_brain(
+        &io,
+        BrainEvent::Update {
+            envelope: envelope(&control.status().await.unwrap()),
+            update: press(3),
+        },
+    );
+    let id = until_reviewing(&control).await;
+    assert!(io.element_calls.lock().unwrap().is_empty(), "acted before the user confirmed");
+    io.confirm(id);
+    timeout(Duration::from_secs(3), async {
+        while io.element_calls.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("pressed after confirmation");
+    assert_eq!(*io.element_calls.lock().unwrap(), [(103, ElementCall::Press)]);
+}
