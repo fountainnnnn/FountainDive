@@ -34,7 +34,7 @@ OpenAI's Skydive showed what a computer-use agent should feel like: a small pill
 
 FountainDive recreates that experience as a free, open-source Mac app, and it was tested on the kinds of jobs Skydive is shown doing: multi-app research, spreadsheets, Keynote charts, Shortcuts, video edits and drawings, including tasks that run for 18 minutes and over 400 actions. It isn't as fast as Skydive and won't do everything Skydive can, but as far as we know it's the only open-source alternative with published results on Skydive-style long tasks.
 
-It runs on macOS 14 or later, listens on your Mac with local speech recognition, and works with any model on OpenRouter. The defaults were picked by testing 29 vision models on real tasks. You pay only for the model calls: about $0.0001 for a quick decision, a few cents for a long task.
+It runs on macOS 14 or later, listens on your Mac with local speech recognition, and works with any model on OpenRouter. The defaults were picked by testing 29 vision models on real tasks. You pay only for the model calls: about $0.0001 for a quick decision and roughly 10 cents for a 15-minute task.
 
 ## Quickstart
 
@@ -119,20 +119,7 @@ Skydive streams live video and is faster per action. FountainDive works from scr
 
 ## Architecture
 
-```mermaid
-flowchart LR
-  you([You]) -- voice --> asr[Local whisper<br/>speech recognition]
-  you -- mouse or keyboard --> takeover[Takeover detection<br/>pause and stop]
-  asr --> agent[Agent loop<br/>Rust engine]
-  cap[Screen capture<br/>ScreenCaptureKit] --> agent
-  agent <-- screenshot and request --> brain[OpenRouter model<br/>default: Muse Ember]
-  agent --> act[Native mouse and<br/>keyboard control]
-  agent --> hud[Pill, agent cursor<br/>and drawings]
-  act --> verify[Self-check<br/>fresh screenshot]
-  verify --> agent
-  takeover --> agent
-  mcp[Coding agents<br/>via MCP] --> agent
-```
+<p align="center"><img src="assets/architecture.png" alt="Architecture: your voice goes to local whisper speech recognition and your mouse or keyboard to takeover detection; both, plus screen capture and coding agents over MCP, feed the Rust agent loop. The loop sends a screenshot and request to the OpenRouter model, drives native mouse and keyboard control and the pill, cursor and drawings, and a self-check with a fresh screenshot feeds back into the loop." width="100%"></p>
 
 One native Rust process handles capture, input, the overlay and the agent loop; the speech server runs alongside it. More: [docs/architecture.md](docs/architecture.md).
 

@@ -1,5 +1,28 @@
 # Architecture and Extension Guide
 
+## The FountainDive app loop
+
+![FountainDive architecture](../assets/architecture.png)
+
+The diagram as Mermaid source (also used to render the image above):
+
+```mermaid
+flowchart LR
+  you([You]) -- voice --> asr[Local whisper<br/>speech recognition]
+  you -- mouse or keyboard --> takeover[Takeover detection<br/>pause and stop]
+  asr --> agent[Agent loop<br/>Rust engine]
+  cap[Screen capture<br/>ScreenCaptureKit] --> agent
+  agent <-- screenshot and request --> brain[OpenRouter model<br/>default: Muse Ember]
+  agent --> act[Native mouse and<br/>keyboard control]
+  agent --> hud[Pill, agent cursor<br/>and drawings]
+  act --> verify[Self-check<br/>fresh screenshot]
+  verify --> agent
+  takeover --> agent
+  mcp[Coding agents<br/>via MCP] --> agent
+```
+
+The rest of this page describes the engine underneath that loop.
+
 FountainDive organizes the codebase into clear, decoupled layers so new models, desktop environments, and agent integrations plug into existing interfaces instead of patching across unrelated modules.
 
 ## System overview
