@@ -1463,6 +1463,15 @@ impl Owner {
         if trust == Trust::Addressed {
             self.room.clear();
         }
+        // A possibly misheard wake phrase during media: set on the turn the
+        // words end up in, below (starting a turn clears it first).
+        let media_wake = match self.media_wakes.iter().position(|words| words == &text) {
+            Some(at) => {
+                self.media_wakes.remove(at);
+                true
+            }
+            None => false,
+        };
         self.user_turn = trust == Trust::Addressed
             || (trust == Trust::Likely
                 && !self.in_conversation()
@@ -1500,10 +1509,12 @@ impl Owner {
             tracing::warn!("A clear request replaces a turn started by unsure speech");
         } else if self.can_interject() {
             self.interject(framed);
+            self.scripts_ask |= media_wake;
             return;
         } else if self.turn_opening() {
             tracing::info!("Speech while a request is being prepared: it follows that request");
             self.queued_speech.push(framed);
+            self.scripts_ask |= media_wake;
             return;
         }
         // Local shortcuts run without the model only on speech that was
@@ -1525,6 +1536,7 @@ impl Owner {
         }
         self.unsure_next = false;
         self.filler_turn = !local && quiet && self.status.state == Running;
+        self.scripts_ask |= media_wake;
     }
 
     /// Local patch: the heard words shown while the pre-filter decides.
@@ -3392,8 +3404,22 @@ impl Owner {
                     });
                     let filter =
                         request_filter(command.clone(), self.filter_context(), self.in_conversation());
-                    self.speech.as_mut().unwrap().screening.push_back(filter);
-                    self.speculate(command).await;
+                    if self.media_playing() {
+                        // Local patch: with other apps playing sound, the
+                        // Mac's own speakers are the likeliest source of a
+                        // "Hey X, …": whatever the filter thinks, the model
+                        // gets the cautious label, nothing starts before the
+                        // verdict, and its shell commands and AppleScript ask.
+                        self.media_wakes.push(command.clone());
+                        let cautious = Box::pin(async move {
+                            let (text, trust) = filter.await;
+                            (text, if trust == Trust::Likely { Trust::Unsure } else { trust })
+                        });
+                        self.speech.as_mut().unwrap().screening.push_back(cautious);
+                    } else {
+                        self.speech.as_mut().unwrap().screening.push_back(filter);
+                        self.speculate(command).await;
+                    }
                 }
                 return;
             }

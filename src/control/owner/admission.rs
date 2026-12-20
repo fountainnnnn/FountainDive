@@ -74,8 +74,12 @@ pub(super) struct SafetyAdmission {
     /// sending, and whatever the send check cannot judge asks.
     pub overheard: bool,
     /// Local patch: the window in front asks for a password, a sign-in or a
-    /// permission (it has a password field, or belongs to a system prompt).
+    /// permission (it has a password field, or belongs to a system prompt),
+    /// on the screenshot the model saw. Checked again live before each step.
     pub auth_dialog: bool,
+    /// Local patch: a turn started by a possibly misheard wake phrase while
+    /// other apps play sound: shell commands and AppleScript ask first.
+    pub scripts_ask: bool,
 }
 
 /// Local patch: system processes whose windows are authentication or
@@ -88,33 +92,79 @@ const AUTH_APPS: [&str; 5] = [
     "universalAccessAuthWarn",
 ];
 
+fn system_prompt(app: &str) -> bool {
+    AUTH_APPS.iter().any(|known| app.eq_ignore_ascii_case(known))
+}
+
+fn auth_table(table: &crate::desktop::elements::ElementTable) -> bool {
+    system_prompt(&table.app) || table.elements.iter().any(|e| e.secure)
+}
+
 /// Local patch: whether the screen the model saw is such a dialog.
 pub(super) fn auth_dialog(observation: Option<&crate::desktop::Observation>) -> bool {
     let Some(observation) = observation else {
         return false;
     };
-    let system = |app: &str| AUTH_APPS.iter().any(|known| app.eq_ignore_ascii_case(known));
     let table = crate::desktop::elements::for_frame(&observation.frame);
     observation
         .active_window
         .as_ref()
         .and_then(|window| window.app.as_deref())
-        .is_some_and(system)
-        || table.is_some_and(|table| system(&table.app) || table.elements.iter().any(|e| e.secure))
+        .is_some_and(system_prompt)
+        || table.is_some_and(|table| auth_table(&table))
 }
 
-/// Local patch: input that lands in the window in front (pointer, keys,
-/// typing, element actions, a paste), as opposed to opening other apps.
-fn into_front_window(update: &Update) -> bool {
-    match update {
-        Update::Ready(_) => gate::acts_on_desktop(update),
-        Update::Block(block) => block
-            .steps()
-            .iter()
-            .any(|step| into_front_window(&Update::Ready(step.clone().into()))),
-        Update::SemanticAction { intent, .. } => intent.eq_ignore_ascii_case("clipboard_paste"),
-        _ => false,
+/// What a live look at the window in front found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Front {
+    AuthDialog,
+    Other,
+    /// The accessibility read did not answer in time.
+    Unknown,
+}
+
+/// Local patch: read the window in front again, now, for a password field
+/// or a system prompt. The model's screenshot can predate a dialog that
+/// appeared since. No answer (no focused app, no Accessibility, which input
+/// needs anyway) counts as no such dialog; a read that does not finish in
+/// time counts as unknown.
+async fn front_now(work: &Work) -> Front {
+    let limits = crate::desktop::elements::ElementLimits {
+        budget: Duration::from_millis(120),
+        ..Default::default()
+    };
+    match tokio::time::timeout(
+        Duration::from_millis(400),
+        work.desktop.element_table(limits),
+    )
+    .await
+    {
+        Ok(Some(table)) if auth_table(&table) => Front::AuthDialog,
+        Ok(_) => Front::Other,
+        Err(_) => Front::Unknown,
     }
+}
+
+/// Local patch: what an authentication dialog in front holds back: every
+/// update that acts on the desktop (pointer, keys, typing, drags, scrolling,
+/// element actions, each step of an action block, pastes, shell commands and
+/// AppleScript, which can click, type into or dismiss the dialog). Exempt
+/// are pure observation (reading the screen or a web page, watching a video)
+/// and opening or raising another app or a URL, which moves focus away from
+/// the dialog without answering it.
+fn held_by_auth_dialog(update: &Update) -> bool {
+    match update {
+        Update::SemanticAction { intent, .. } => !matches!(
+            intent.to_ascii_lowercase().as_str(),
+            "read_screen" | "read_url" | "watch_video" | "launch_app" | "open_url" | "focus_window"
+        ),
+        _ => gate::acts_on_desktop(update),
+    }
+}
+
+fn script(update: &Update) -> bool {
+    matches!(update, Update::SemanticAction { intent, .. }
+        if intent.eq_ignore_ascii_case("run_shell") || intent.eq_ignore_ascii_case("applescript"))
 }
 
 impl SafetyAdmission {
@@ -144,7 +194,17 @@ impl SafetyAdmission {
         // Local patch: password, sign-in and permission dialogs are the
         // user's. On overheard speech nothing is done in them; on the user's
         // own words every step in them waits for the user's Confirm click.
-        let auth = self.auth_dialog && into_front_window(update);
+        // The screen is read again before each step (each step of an action
+        // block comes through here); a read that cannot finish counts as a
+        // dialog on overheard speech, and as the screenshot showed otherwise.
+        let held = held_by_auth_dialog(update);
+        let auth = held
+            && (self.auth_dialog
+                || match front_now(work).await {
+                    Front::AuthDialog => true,
+                    Front::Other => false,
+                    Front::Unknown => self.overheard,
+                });
         if auth && self.overheard {
             return Ok(AdmissionDecision::Block(
                 "This dialog asks for a password, a sign-in or a permission: it is the user's. \
@@ -152,7 +212,7 @@ impl SafetyAdmission {
                     .into(),
             ));
         }
-        let floor = if mode == ExecutionMode::StepConfirm || auth {
+        let floor = if mode == ExecutionMode::StepConfirm || auth || (self.scripts_ask && script(update)) {
             true
         } else if gate::single_backspace(update) {
             // Local patch: Backspace edits text; it never needs a confirmation.

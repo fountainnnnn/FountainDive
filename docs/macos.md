@@ -20,7 +20,9 @@ With a wake word configured, FountainDive checks whether another app is playing 
 
 Without the wake word, speech goes through a fast request check that asks whether the words were said to the assistant. After two utterances within 40 s that were not for Dive, the room counts as in conversation: the check's bar rises, and what still reaches the model is labelled as heard during a conversation. Saying "Hey Dive", typing a command, or 40 quiet seconds end that; right after a task you asked for, follow-ups count as yours. The model is told to act only on words that make sense as an instruction to a computer assistant and never to open mail, messages or files because of an overheard sentence.
 
-When the window in front has a password field, or belongs to a system authentication or permission prompt (SecurityAgent, UserNotificationCenter and similar), clicks, keys, typing and element actions in it are refused on a turn started by speech without the wake word, and wait for your Confirm click otherwise.
+When the window in front has a password field, or belongs to a system authentication or permission prompt (SecurityAgent, UserNotificationCenter and similar), every step that acts on the desktop is refused on a turn started by speech without the wake word, and waits for your Confirm click otherwise. That covers clicks, keys, typing, drags, scrolling, element actions, each step of an action block, pastes, shell commands and AppleScript; only reading the screen or a page, watching a video, and opening or raising another app or a URL (which move focus away without answering the dialog) are exempt. The window in front is read again (accessibility, within 400 ms) just before each step, so a dialog that appeared after the model's screenshot is caught. If that read does not finish in time, a turn without the wake word is treated as facing such a dialog; a turn you started uses what the screenshot showed.
+
+A "Hey X, …" whose name was probably misheard, heard while other apps play sound, reaches the model only with the cautious label, and shell commands and AppleScript in that turn ask first.
 
 ## Numbered elements (accessibility)
 

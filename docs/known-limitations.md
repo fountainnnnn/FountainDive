@@ -58,6 +58,7 @@ Treat them as experimental, and tell us what you see.
 - **Prompt-injection resistance is a mitigation.** The model is told that only you give orders and that page text is data, FountainDive asks before sending or permanently deleting, and it pauses when you touch the mouse or keyboard. These reduce the risk. They do not make it zero. See [../SECURITY.md](../SECURITY.md).
 - **Screenshots go to OpenRouter.** Each step sends a screenshot and your request to the brain model, and the send check model sees a screenshot before submit-type actions. Speech recognition, capture and control stay on your Mac.
 - **The send check is a general vision model.** It decides from the screen whether a Return or a submit click would send something. It can be wrong.
+- **No confirmation for shell commands on speech without the wake word.** FountainDive is meant to work hands-free without saying "Hey Dive", so in a quiet room a turn started without the wake word can run shell commands and AppleScript without asking; only sends, permanent deletes and sign-in or permission dialogs ask. This is a deliberate trade-off. The exception is a probably misheard "Hey …" while other apps play sound, where the Mac's own speakers are the likeliest source: shell commands and AppleScript then ask first.
 - **Standing instructions are trusted.** Anything you write in `~/.config/fountaindive/instructions.md` is read at start and given to the model.
 
 ## Costs

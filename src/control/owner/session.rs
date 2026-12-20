@@ -331,6 +331,7 @@ never start over or redo steps that are already done.",
         self.interjected = false;
         self.owed.clear();
         self.holding = false;
+        self.scripts_ask = false;
         self.filler_turn = false;
         self.checking = false;
         self.queued_speech.clear();

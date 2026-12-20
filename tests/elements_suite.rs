@@ -677,3 +677,26 @@ async fn steps_in_a_sign_in_dialog_wait_for_the_users_confirmation() {
     .expect("pressed after confirmation");
     assert_eq!(*io.element_calls.lock().unwrap(), [(103, ElementCall::Press)]);
 }
+
+/// Local patch: in a sign-in dialog a shell command can type into it or
+/// dismiss it, so on the user's own request it waits for the Confirm click
+/// like any other step there.
+#[tokio::test]
+async fn a_shell_command_with_a_sign_in_dialog_in_front_waits_for_confirmation() {
+    let mut password = element(2, "text field", "Password", 100, 80);
+    password.secure = true;
+    let (io, control) = turn(vec![element(1, "text field", "Email", 100, 40), password]).await;
+    send_to_brain(
+        &io,
+        BrainEvent::Update {
+            envelope: envelope(&control.status().await.unwrap()),
+            update: Update::SemanticAction {
+                intent: "run_shell".into(),
+                target: "true".into(),
+                expected_effect: "Done".into(),
+            },
+        },
+    );
+    until_reviewing(&control).await;
+    assert!(io.applied.lock().unwrap().is_empty());
+}

@@ -229,6 +229,11 @@ pub(super) struct Owner {
     user_turn: bool,
     /// Local patch: the model's last reply showed something.
     said_something: bool,
+    /// Local patch: this turn came from a possibly misheard wake phrase
+    /// while other apps played sound; see [`admission::SafetyAdmission`].
+    pub(super) scripts_ask: bool,
+    /// Local patch: such utterances waiting for the request filter.
+    pub(super) media_wakes: Vec<String>,
     pub(super) last_finish: Option<std::time::Instant>,
     /// Local patch: the model is doing an ongoing job over what it hears
     /// (it said so with the listening marker); nearby speech goes to it.
@@ -398,6 +403,8 @@ impl Owner {
             engaged_until: None,
             user_turn: false,
             said_something: false,
+            scripts_ask: false,
+            media_wakes: Vec::new(),
             last_finish: None,
             interpreting: false,
             reply_buf: String::new(),
@@ -1915,6 +1922,7 @@ impl Owner {
             typed: self.typed_in_task,
             overheard: self.overheard_turn && reply.tool.is_some(),
             auth_dialog: reply.tool.is_some() && admission::auth_dialog(self.last.as_ref()),
+            scripts_ask: self.scripts_ask && reply.tool.is_some(),
         };
         if gate::types_text(&update) {
             self.typed_in_task = true;

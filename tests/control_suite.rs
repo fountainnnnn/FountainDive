@@ -7483,11 +7483,15 @@ async fn a_possible_wake_phrase_passed_by_the_filter_reaches_the_model() {
         .push(Ok(Final("Hey dog, what's ten times ten #pass?".into())));
     until_inputs(io, 2).await;
     let heard = said(io);
+    // Local patch: during media the label stays cautious whatever the filter
+    // scored, and shell commands in that turn ask first.
     assert!(
-        heard[0].starts_with(LIKELY_LABEL)
-            && heard[0].ends_with("] What's ten times ten #pass?"),
+        heard[0].starts_with(OVERHEARD) && heard[0].ends_with("] What's ten times ten #pass?"),
         "{heard:?}"
     );
+    queue_brain_update(io, &_control, semantic("run_shell", "true")).await;
+    until_state(&_control, SessionState::Reviewing).await;
+    assert!(io.applied.lock().unwrap().is_empty());
 }
 
 /// Local patch: greetings to people keep the media rule, and muting closes
@@ -7620,17 +7624,11 @@ async fn a_follow_up_after_a_task_for_the_user_is_not_treated_as_room_talk() {
     assert!(heard.starts_with(LIKELY_LABEL), "{heard}");
 }
 
-/// Local patch: a sign-in dialog (a password field in the window in front)
-/// is the user's. On overheard speech nothing is done in it.
-#[tokio::test]
-async fn an_overheard_turn_cannot_act_in_a_sign_in_dialog() {
+fn sign_in_dialog() -> Vec<fountaindive::desktop::elements::Element> {
     use fountaindive::desktop::{
         Rect,
         elements::{Element, ElementActions},
     };
-    use fountaindive::models::SpeechEvent::*;
-    let (recorder, control) = wake_listener().await;
-    let io = &recorder.io;
     let field = |number: u32, role: &str, label: &str, secure: bool| Element {
         number,
         handle: 100 + u64::from(number),
@@ -7641,32 +7639,85 @@ async fn an_overheard_turn_cannot_act_in_a_sign_in_dialog() {
         actions: ElementActions { press: role == "button", ..Default::default() },
         ..Default::default()
     };
-    *io.elements.lock().unwrap() = vec![
+    vec![
         field(1, "text field", "Email", false),
         field(2, "text field", "Password", true),
         field(3, "button", "Sign In", false),
-    ];
+    ]
+}
+
+/// An overheard turn (speech without the wake word) with the dialog in
+/// front, or appearing only after the screenshot the model saw (`late`).
+async fn overheard_turn_at_sign_in(late: bool) -> (Arc<Recorder>, ControlHandle) {
+    use fountaindive::models::SpeechEvent::*;
+    let (recorder, control) = wake_listener_with(ControlConfig {
+        wake_enabled: true,
+        wake_words: vec!["Dive".into()],
+        action_block_enabled: true,
+        ..config()
+    })
+    .await;
+    let io = &recorder.io;
+    if !late {
+        *io.elements.lock().unwrap() = sign_in_dialog();
+    }
     recorder
         .recognition
         .push(Ok(Final("Sign in to the account".into())));
     until_inputs(io, 2).await;
-    let result = queue_brain_update(
-        io,
-        &control,
+    if late {
+        *io.elements.lock().unwrap() = sign_in_dialog();
+    }
+    (recorder, control)
+}
+
+async fn until_refused_as_the_users(io: &Harness) {
+    timeout(Duration::from_secs(3), async {
+        while !io.brain_inputs.lock().unwrap().iter().any(|input| matches!(input,
+            BrainInput::ToolResult { result: ResultMsg::Failed(reason), .. }
+            | BrainInput::ToolResult {
+                result: ResultMsg::Block(BlockOutcome::Aborted { completed_steps: 0, reason, .. }),
+                ..
+            } if reason.contains("the user's")))
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("not refused: {:?}", io.brain_inputs.lock().unwrap()));
+}
+
+/// Local patch: a sign-in dialog (a password field in the window in front)
+/// is the user's. On overheard speech nothing that could act on it runs:
+/// element presses, keys, drags, action-block steps, shell commands and
+/// AppleScript are all refused, even when the dialog appeared after the
+/// screenshot the model saw.
+#[tokio::test]
+async fn every_desktop_input_is_refused_in_a_sign_in_dialog_on_overheard_speech() {
+    let point = |x: f64| Target::Point(NormPoint { x, y: 0.5 });
+    let updates = [
         Update::Ready(Action::Element {
             number: 3,
             action: ElementVerb::Press,
             text: None,
             element: None,
         }),
-    )
-    .await;
-    let _ = result;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let refused = io.brain_inputs.lock().unwrap().iter().any(|input| matches!(input,
-        BrainInput::ToolResult { result: ResultMsg::Failed(reason), .. } if reason.contains("the user's")));
-    assert!(refused, "{:?}", io.brain_inputs.lock().unwrap());
-    assert!(io.element_calls.lock().unwrap().is_empty());
-    assert!(io.applied.lock().unwrap().is_empty());
-    assert_ne!(control.status().await.unwrap().state, SessionState::Reviewing);
+        Update::Ready(Action::Key { chord: vec!["Return".into()] }),
+        Update::Ready(Action::Drag { from: point(0.2), to: point(0.6) }),
+        Update::Block(
+            ActionBlock::new(vec![ActionBlockStep::PressKey { chord: vec!["Tab".into()] }]).unwrap(),
+        ),
+        semantic("run_shell", "osascript -e 'tell application \"System Events\" to keystroke return'"),
+        semantic("applescript", "tell application \"System Events\" to keystroke return"),
+    ];
+    for (n, update) in updates.into_iter().enumerate() {
+        let (recorder, control) = overheard_turn_at_sign_in(n % 2 == 1).await;
+        let io = &recorder.io;
+        queue_brain_update(io, &control, update.clone()).await;
+        until_refused_as_the_users(io).await;
+        assert!(io.element_calls.lock().unwrap().is_empty(), "{update:?}");
+        assert!(io.applied.lock().unwrap().is_empty(), "{update:?}");
+        assert_ne!(control.status().await.unwrap().state, SessionState::Reviewing, "{update:?}");
+        control.stop().await.unwrap();
+    }
 }
