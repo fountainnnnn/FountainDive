@@ -470,8 +470,9 @@ enum Segment {
     Early(u64, Pcm),
     Retract(u64),
     // `true` only when nothing after the last speculative clip rose above
-    // the background, so its transcript may stand in. Likewise the length
-    // of the last rolling snapshot, if nothing after it did.
+    // the background, so its transcript may stand in. For a rolling turn,
+    // where its last voiced block ends: a rolling pass at least that long
+    // heard everything said and may stand in too.
     Commit(u64, Pcm, bool, Option<usize>),
     // The open utterance so far, for transcript-stability endpointing;
     // `true` if taken at the start of a pause.
@@ -542,13 +543,14 @@ impl Room {
     // Whether a rolling snapshot of a `len`-sample turn is due now: every
     // ROLL_EVERY while sound goes on, and once at the start of a pause long
     // enough for an early upload (which a rolling turn sends this way, so
-    // that one request, not two, races the pause).
-    fn due(&mut self, len: usize, paused: bool) -> bool {
+    // that one request, not two, races the pause) if something was said
+    // (up to `said`) since the last snapshot.
+    fn due(&mut self, len: usize, paused: bool, said: usize) -> bool {
         if !paused {
             self.pause_rolled = false;
         }
         let due = if paused {
-            !self.pause_rolled && len > self.last_roll
+            !self.pause_rolled && said > self.last_roll
         } else {
             len >= self.last_roll + ROLL_EVERY
         };
@@ -595,10 +597,13 @@ fn segments(
         // not each start and abort a transcription.
         let mut longest = 0;
         let mut voiced = 0;
-        // Local patch: rolling transcription state (live capture only), and
-        // where the last rolling snapshot ended (block index, samples).
+        // Local patch: rolling transcription state (live capture only),
+        // whether this turn was snapshotted, and where its last voiced
+        // block ends.
         let mut room = Room::default();
-        let mut rolled: Option<(usize, usize)> = None;
+        let mut rolled = false;
+        let mut voiced_end = 0;
+        let mut last_voiced = 0;
         let mut frame = Vec::new().into_iter();
         loop {
             let mut eof = false;
@@ -622,7 +627,9 @@ fn segments(
                     spent = 0;
                     held = 0;
                     longest = 0;
-                    rolled = None;
+                    rolled = false;
+                    voiced_end = 0;
+                    last_voiced = 0;
                     room.close();
                 }
             }
@@ -677,6 +684,7 @@ fn segments(
             let sustained = gate.sustains(level, noise);
             held = if sustained { held + block.len() } else { 0 };
             if sustained && gate.voiced(level, noise) {
+                last_voiced = gate.samples.len();
                 let previous = voiced;
                 voiced += block.len() - padding;
                 if previous < minimum && voiced >= minimum {
@@ -693,6 +701,8 @@ fn segments(
                 if voiced >= minimum {
                     longest = longest.max(gap);
                 }
+                // Only a run that holds the turn (not a knock) was said.
+                voiced_end = last_voiced;
                 room.broke(gap >= early_due);
                 gate.quiet = padding;
                 if speculative {
@@ -740,7 +750,7 @@ fn segments(
                             .all(|&(level, _)| !gate.sustains(level, noise))
                     };
                     let reuse = speculative && quiet_since(early_at);
-                    let rolled = rolled.filter(|&(at, _)| quiet_since(at)).map(|(_, len)| len);
+                    let rolled = rolled.then_some(voiced_end);
                     events
                         .emit(Segment::Commit(
                             room.serial,
@@ -758,7 +768,9 @@ fn segments(
                 spent = 0;
                 held = 0;
                 longest = 0;
-                rolled = None;
+                rolled = false;
+                voiced_end = 0;
+                last_voiced = 0;
                 room.close();
             } else if !speculative
                 && !(close.is_some() && room.rolls())
@@ -782,9 +794,9 @@ fn segments(
             if gate.in_speech
                 && close.is_some()
                 && !speculative
-                && room.due(gate.samples.len(), pausing)
+                && room.due(gate.samples.len(), pausing, voiced_end)
             {
-                rolled = Some((gate.levels.len(), gate.samples.len()));
+                rolled = true;
                 events
                     .emit(Segment::Rolling(room.serial, gate.samples.clone(), pausing))
                     .await?;
@@ -881,8 +893,9 @@ impl Speech for Transcriber {
                         Some(Segment::Early(serial, _) | Segment::Retract(serial) | Segment::Commit(serial, ..) | Segment::Rolling(serial, ..)) if serial <= closed => {}
                         Some(Segment::Rolling(serial, samples, pausing)) => {
                             if active.is_none() {
-                                // The snapshot at a pause holds everything
-                                // said; it replaces a pass taken mid-speech
+                                // A snapshot at a pause is only taken when
+                                // something was said since the last one, so
+                                // it replaces a pass that missed those words
                                 // (not one taken at an earlier pause, or a
                                 // room whose pauses keep breaking would never
                                 // let a pass finish).
@@ -908,10 +921,10 @@ impl Speech for Transcriber {
                             // running is awaited rather than sent again.
                             let mut pass = None;
                             if !reuse && let Some(len) = rolled {
-                                if let Some((_, _, done)) = answered.take().filter(|a| a.0 == serial && a.1 == len) {
+                                if let Some((_, _, done)) = answered.take().filter(|a| a.0 == serial && a.1 >= len) {
                                     text = Some(done);
                                     active = None;
-                                } else if roll.as_ref().is_some_and(|r| r.0 == serial && r.1 == len) {
+                                } else if roll.as_ref().is_some_and(|r| r.0 == serial && r.1 >= len) {
                                     pass = roll.take().map(|r| r.2);
                                 }
                             }
