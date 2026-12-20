@@ -65,6 +65,7 @@ const ROLL_MAX: usize = 12;
 const ROOM_MEMORY: usize = RATE * 30;
 const ROLL_APART: usize = RATE * 4 / 5;
 const ROLL_IDLE: usize = 3;
+const FRESH_GAP: usize = RATE / 2;
 const HEARD_CAP: usize = 32;
 const HEARD_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -475,8 +476,9 @@ enum Segment {
     // heard everything said and may stand in too.
     Commit(u64, Pcm, bool, Option<usize>),
     // The open utterance so far, for transcript-stability endpointing;
-    // `true` if taken at the start of a pause.
-    Rolling(u64, Pcm, bool),
+    // `true` if taken at the start of a pause, and whether the turn opened
+    // fresh (see `Room`).
+    Rolling(u64, Pcm, bool, bool),
 }
 
 // Local patch: when a live turn is also endpointed by transcript stability.
@@ -493,6 +495,10 @@ struct Room {
     // Samples heard since capture began, and at this turn's onset.
     clock: usize,
     opened: usize,
+    // Where the last turn ended, and whether this one opened after at least
+    // FRESH_GAP of idle room: a voice starting, not music that never stops.
+    ended: usize,
+    fresh: bool,
     noisy_until: usize,
     rolling: bool,
     paused_once: bool,
@@ -508,6 +514,8 @@ impl Room {
             serial: self.serial + 1,
             clock: self.clock,
             opened: self.clock,
+            ended: self.ended,
+            fresh: self.clock >= self.ended + FRESH_GAP,
             noisy_until: self.noisy_until,
             rolling: self.clock < self.noisy_until,
             ..Self::default()
@@ -519,6 +527,7 @@ impl Room {
             self.noisy_until = self.clock + ROOM_MEMORY;
         }
         self.rolling = false;
+        self.ended = self.clock;
     }
 
     // A run of sound restarted a pause; `long` if an early upload was due.
@@ -798,7 +807,7 @@ fn segments(
             {
                 rolled = true;
                 events
-                    .emit(Segment::Rolling(room.serial, gate.samples.clone(), pausing))
+                    .emit(Segment::Rolling(room.serial, gate.samples.clone(), pausing, room.fresh))
                     .await?;
             }
             if eof {
@@ -891,7 +900,10 @@ impl Speech for Transcriber {
                         None => return Ok(()),
                         Some(Segment::Start) => events.emit(SpeechEvent::SpeechStarted).await?,
                         Some(Segment::Early(serial, _) | Segment::Retract(serial) | Segment::Commit(serial, ..) | Segment::Rolling(serial, ..)) if serial <= closed => {}
-                        Some(Segment::Rolling(serial, samples, pausing)) => {
+                        Some(Segment::Rolling(serial, samples, pausing, fresh)) => {
+                            if judge.serial != serial {
+                                judge = Rolling { serial, fresh, ..Rolling::default() };
+                            }
                             if active.is_none() {
                                 // A snapshot at a pause is only taken when
                                 // something was said since the last one, so
@@ -931,18 +943,25 @@ impl Speech for Transcriber {
                             let rolled_in = text.is_some() || pass.is_some();
                             roll = None;
                             waiting = None;
-                            // A rolling turn whose passes (two or more) never
-                            // showed growing words was heard as background;
-                            // its texts are too, and its final must agree
-                            // with its last pass.
-                            let last = (judge.serial == serial && !judge.evidence && judge.passes.len() >= 2)
-                                .then(|| judge.passes.last().map(|p| p.words.clone()))
-                                .flatten();
-                            if last.is_some() {
+                            // A rolling turn judged background is dropped and
+                            // its guesses remembered. One that sounded like a
+                            // voice keeps what it showed: if its final comes
+                            // back empty or as a known guess, the last text it
+                            // showed is the final instead (a turn that showed
+                            // words never ends in silence). A fresh turn is
+                            // not held to guesses remembered from music.
+                            let judged = judge.serial == serial && !judge.passes.is_empty();
+                            let background = judged && !judge.speech_like();
+                            if background {
+                                tracing::debug!("speech turn heard as background; no final");
                                 memory.learn(judge.passes.iter().map(|p| &p.words));
                             }
+                            let fallback = (judged && !background)
+                                .then(|| judge.shown_text.clone())
+                                .flatten();
+                            let remember = !(judged && judge.fresh);
                             let heard = |done: &str, memory: &mut Heard| {
-                                admit(done, last.as_deref(), controlled, memory)
+                                admit(done, background, remember, controlled, memory)
                             };
                             judge = Rolling::default();
                             // Local patch: a transcript of a prefix never
@@ -957,26 +976,52 @@ impl Speech for Transcriber {
                                 dump_clip(dir, "commit-reused", &samples);
                             }
                             if let Some(done) = text.take() {
-                                if !heard(&done, &mut memory) {
-                                    events.emit(SpeechEvent::Partial(String::new())).await?;
-                                } else {
-                                    events.emit(SpeechEvent::Final(done)).await?;
-                                    events.emit(SpeechEvent::SpeechEnded).await?;
+                                match (heard(&done, &mut memory), fallback) {
+                                    (true, _) => {
+                                        events.emit(SpeechEvent::Final(done)).await?;
+                                        events.emit(SpeechEvent::SpeechEnded).await?;
+                                    }
+                                    (false, Some(shown)) => {
+                                        events.emit(SpeechEvent::Final(shown)).await?;
+                                        events.emit(SpeechEvent::SpeechEnded).await?;
+                                    }
+                                    (false, None) => {
+                                        events.emit(SpeechEvent::Partial(String::new())).await?;
+                                    }
                                 }
                             } else {
                                 let mut committed = pass
                                     .or_else(|| active.take())
                                     .unwrap_or_else(|| request(samples, "commit"));
                                 let mut dropped = false;
+                                let mut ended = false;
                                 while let Some(event) = committed.next().await {
                                     match event? {
                                         SpeechEvent::Final(done) if !heard(&done, &mut memory) => {
                                             dropped = true;
-                                            events.emit(SpeechEvent::Partial(String::new())).await?;
+                                            if let Some(shown) = fallback.clone() {
+                                                ended = true;
+                                                events.emit(SpeechEvent::Final(shown)).await?;
+                                                events.emit(SpeechEvent::SpeechEnded).await?;
+                                            } else {
+                                                events.emit(SpeechEvent::Partial(String::new())).await?;
+                                            }
                                         }
                                         SpeechEvent::SpeechEnded if dropped => {}
+                                        SpeechEvent::SpeechEnded => {
+                                            ended = true;
+                                            events.emit(SpeechEvent::SpeechEnded).await?;
+                                        }
                                         event => events.emit(event).await?,
                                     }
+                                }
+                                // A failed request after shown words still
+                                // ends the turn with what was shown.
+                                if !ended && !dropped && let Some(shown) = fallback {
+                                    events.emit(SpeechEvent::Final(shown)).await?;
+                                    events.emit(SpeechEvent::SpeechEnded).await?;
+                                } else if !ended && !dropped && judged {
+                                    events.emit(SpeechEvent::Partial(String::new())).await?;
                                 }
                             }
                         }
@@ -1008,7 +1053,7 @@ impl Speech for Transcriber {
                         if judge.serial != serial {
                             judge = Rolling { serial, ..Rolling::default() };
                         }
-                        let known = memory.knows(&done);
+                        let known = !judge.fresh && memory.knows(&done);
                         match judge.pass(len, words(&done), known) {
                             Verdict::Stable => {
                                 closed = serial;
@@ -1024,6 +1069,7 @@ impl Speech for Transcriber {
                                 closed = serial;
                                 waiting = None;
                                 let _ = closer.send(Close { serial, commit: false, keep_from: 0 });
+                                tracing::debug!("speech turn heard as background; dropped");
                                 memory.learn(judge.passes.iter().map(|p| &p.words));
                                 if judge.shown {
                                     events.emit(SpeechEvent::Partial(String::new())).await?;
@@ -1032,6 +1078,7 @@ impl Speech for Transcriber {
                             }
                             Verdict::Show => {
                                 judge.shown = true;
+                                judge.shown_text = Some(done.clone());
                                 events.emit(SpeechEvent::Partial(done)).await?;
                             }
                             Verdict::Quiet => {}
@@ -1044,22 +1091,19 @@ impl Speech for Transcriber {
 }
 
 // Local patch: whether a live final is passed on. Not if it holds no words
-// (only sound tags such as "*sad music*"), if it repeats words recently heard
-// as background, or, for a turn whose rolling passes never grew, if it does
-// not begin as the last pass did: Whisper's guesses on music change from one
-// clip to the next, while words that were spoken stay.
-fn admit(done: &str, last: Option<&[String]>, controlled: bool, memory: &mut Heard) -> bool {
+// (only sound tags such as "*sad music*"), if its turn was judged background,
+// or (unless the turn opened fresh) if it repeats words recently heard as
+// background.
+fn admit(done: &str, background: bool, remember: bool, controlled: bool, memory: &mut Heard) -> bool {
     if !controlled {
         return true;
     }
     let spoken = words(done);
-    let admitted = !spoken.is_empty()
-        && !memory.knows(done)
-        && last.is_none_or(|last| last.first().is_some_and(|w| spoken[0] == *w));
-    if !admitted {
+    if background {
         memory.learn(std::iter::once(&spoken));
+        return false;
     }
-    admitted
+    !spoken.is_empty() && !(remember && memory.knows(done))
 }
 
 // Local patch: the words of a transcript, for comparing rolling passes:
@@ -1089,6 +1133,8 @@ fn words(text: &str) -> Vec<String> {
 struct Pass {
     len: usize,
     words: Vec<String>,
+    // Words that count: not empty, and not a guess known as background.
+    heard: bool,
 }
 
 enum Verdict {
@@ -1103,27 +1149,39 @@ enum Verdict {
 
 // Local patch: judges the rolling passes of one open turn.
 //
-// Speech shows up as text that grows as it is spoken: a later pass extends
-// an earlier one (more words, same first word). Whisper's guesses on music
-// ("Thank you.", "Okay.", "so") do not grow; they come and go unrelated to
-// each other. So a turn commits on two passes ROLL_APART or more apart
-// whose words agree (the last word may be rewritten) once it has grown, and
-// is dropped after ROLL_IDLE passes in a row that neither grew nor agreed
-// with the one before, if it never grew at all.
+// The commit criterion is stability: two passes ROLL_APART or more apart
+// whose words agree (one word may be heard differently) end the turn with
+// that text, as long as the turn sounds like a voice. A short command is
+// often heard in full by the first pass after it ends, so it need not grow.
+//
+// What tells music apart is how Whisper guesses at it: the guesses change
+// from pass to pass ("Thank you.", "Okay.", "so", a stray sentence), and
+// the favourites are short and come back. So a turn counts as a voice if
+// its text grew as it was spoken (a later pass extends an earlier one), if
+// it opened fresh after idle room, or if its words were consistent from the
+// first pass and run to three or more. A turn that is none of these is
+// background: it never commits, and is dropped after ROLL_IDLE passes in a
+// row that were silent or repeated an unrelated earlier guess.
 #[derive(Default)]
 struct Rolling {
     serial: u64,
+    fresh: bool,
     passes: Vec<Pass>,
+    // A later pass extended an earlier one.
     evidence: bool,
+    // A pass with words was unrelated to the one before it.
+    changed: bool,
     idle: usize,
     shown: bool,
+    // The last text shown while the turn was open.
+    shown_text: Option<String>,
 }
 
 impl Rolling {
     fn pass(&mut self, len: usize, words: Vec<String>, known: bool) -> Verdict {
         let silent = words.is_empty() || known;
         let extends = |p: &Pass| {
-            !p.words.is_empty() && p.words.len() < words.len() && p.words[0] == words[0]
+            p.heard && p.words.len() < words.len() && p.words[0] == words[0]
         };
         if !silent && self.passes.iter().any(extends) {
             self.evidence = true;
@@ -1133,30 +1191,42 @@ impl Rolling {
         // be heard differently ("Tai" for "Ty", "2+" for "2+2").
         let agrees = previous.is_some_and(|p| {
             let differ = p.words.iter().zip(&words).filter(|(a, b)| a != b).count();
-            !silent && p.words.len() == words.len() && differ <= usize::from(words.len() > 1)
+            !silent && p.heard && p.words.len() == words.len() && differ <= usize::from(words.len() > 1)
         });
         let apart = previous.is_some_and(|p| len >= p.len + ROLL_APART);
         let grew = previous.is_some_and(extends);
         // Unrelated words count toward giving up only if this window already
         // produced them: music draws on a few guesses again and again, while
         // the first pass of a voice is new (and words after silence fresh).
-        let unrelated = previous.is_some_and(|p| !p.words.is_empty()) && !(agrees || grew);
+        let unrelated = previous.is_some_and(|p| p.heard) && !silent && !(agrees || grew);
+        self.changed |= unrelated;
         let repeated = self.passes.iter().any(|p| p.words == words);
         if silent || (unrelated && repeated) {
             self.idle += 1;
         } else if !unrelated {
             self.idle = 0;
         }
-        self.passes.push(Pass { len, words });
-        if self.evidence && agrees && apart {
+        self.passes.push(Pass { len, words, heard: !silent });
+        if agrees && apart && self.speech_like() {
             Verdict::Stable
-        } else if !self.evidence && self.idle >= ROLL_IDLE {
+        } else if self.idle >= ROLL_IDLE && !self.speech_like() {
             Verdict::Reset
         } else if silent {
             Verdict::Quiet
         } else {
             Verdict::Show
         }
+    }
+
+    // Whether the turn sounds like a voice rather than background.
+    fn speech_like(&self) -> bool {
+        let words = self
+            .passes
+            .iter()
+            .rev()
+            .find(|p| p.heard)
+            .map_or(0, |p| p.words.len());
+        words > 0 && (self.evidence || self.fresh || (!self.changed && words >= 3))
     }
 }
 
@@ -1307,11 +1377,14 @@ mod tests {
     }
 
     #[test]
-    fn rolling_commits_text_that_grew_then_stopped_and_drops_unrelated_guesses() {
+    fn rolling_commits_stable_speech_and_drops_changing_guesses() {
         use super::{RATE, Rolling, Verdict, words};
         let second = RATE * 4 / 5;
-        let judge = |texts: &[&str]| {
-            let mut rolling = Rolling::default();
+        let judge_in = |fresh: bool, texts: &[&str]| {
+            let mut rolling = Rolling {
+                fresh,
+                ..Rolling::default()
+            };
             texts
                 .iter()
                 .enumerate()
@@ -1323,6 +1396,24 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
+        let judge = |texts: &[&str]| judge_in(false, texts);
+        // Follow-up from a live test: a short command heard in full by the
+        // first pass after it ended, in a room still marked noisy. It never
+        // grows, and it must still commit.
+        assert_eq!(
+            judge(&["What's on my screen right now?", "What's on my screen right now?"]),
+            ["show", "stable"]
+        );
+        // After idle room, even two words that agree are a voice.
+        assert_eq!(judge_in(true, &["Stop it.", "Stop it."]), ["show", "stable"]);
+        // In a room that never went quiet, Whisper's short favourites do not
+        // commit even when two passes agree...
+        assert_eq!(judge(&["Thank you.", "Thank you."]), ["show", "show"]);
+        // ...nor does a longer guess once the guesses have been changing.
+        assert_eq!(
+            judge(&["Thank you.", "Okay.", "I'm going to go to the next one.", "I'm going to go to the next one."]),
+            ["show", "show", "show", "show"]
+        );
         // Grows, then holds; the last word may be rewritten.
         assert_eq!(
             judge(&["Hey,", "Hey Dive, open Safar", "Hey Dive, open Safari."]),
@@ -1333,8 +1424,8 @@ mod tests {
             judge(&["Hey", "Hey Dive", "Hey Dive open", "Hey Dive open Safari and"]),
             ["show", "show", "show", "show"]
         );
-        // Music: the same guess twice never grew, so it is not committed;
-        // guesses that keep coming back, or tags, end the window.
+        // Music: guesses that keep changing and coming back, or tags, end the
+        // window.
         assert_eq!(
             judge(&["Thank you.", "Thank you.", "Okay.", "Thank you.", "so", "Okay.", "Thank you."]),
             ["show", "show", "show", "show", "show", "show", "reset"]

@@ -988,6 +988,8 @@ async fn listen(
     config: &fountaindive::control::ControlConfig,
 ) -> Vec<(Duration, SpeechEvent)> {
     let (mic, pcm) = unbounded();
+    // Three seconds of silence at the end, so every turn gets to end.
+    let audio = [audio, vec![0; 3 * 16_000]].concat();
     let total = audio.len();
     let played = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = played.clone();
@@ -1030,6 +1032,21 @@ fn finals(events: &[(Duration, SpeechEvent)]) -> Vec<(Duration, String)> {
         .collect()
 }
 
+// Every turn that showed words ends in a final or is cleared (an empty
+// partial, the explicit "that was background"); none is left hanging.
+fn assert_no_partial_left_hanging(events: &[(Duration, SpeechEvent)]) {
+    let mut showing = None;
+    for (at, event) in events {
+        match event {
+            SpeechEvent::Partial(text) if text.trim().is_empty() => showing = None,
+            SpeechEvent::Partial(text) => showing = Some((*at, text.clone())),
+            SpeechEvent::Final(_) => showing = None,
+            _ => {}
+        }
+    }
+    assert!(showing.is_none(), "partial never resolved: {showing:?}\n{events:?}");
+}
+
 #[tokio::test]
 async fn over_music_a_command_commits_once_its_transcript_stops_growing() {
     let (stt, listener) = local_base().await;
@@ -1045,6 +1062,28 @@ async fn over_music_a_command_commits_once_its_transcript_stops_growing() {
     // The words were shown while the turn was open.
     assert!(events.iter().any(|(_, e)| matches!(e, SpeechEvent::Partial(t) if t.starts_with("hey"))));
     assert_eq!(recognizer.lock().unwrap().most, 1);
+    assert_no_partial_left_hanging(&events);
+}
+
+// Local patch: follow-up from a live test. A short command heard in full by
+// the first pass after it ended never grows; it commits on the next pass
+// that agrees, not at a pause or the hard bound (music never lets one come).
+#[tokio::test]
+async fn over_music_a_short_command_heard_whole_commits_on_the_second_agreeing_pass() {
+    let (stt, listener) = local_base().await;
+    fake_recognizer(listener, Duration::from_millis(20), |clip| {
+        if words_in(clip) >= 1 { "What's on my screen right now?" } else { "" }.into()
+    });
+    let audio = [music(6), voice(1), music(6)].concat();
+    let events = listen(stt.as_ref(), audio, &quick_turns()).await;
+    let finals = finals(&events);
+    assert_eq!(finals.len(), 1, "{events:?}");
+    let (at, text) = &finals[0];
+    assert_eq!(text, "What's on my screen right now?");
+    // Spoken until 7 s: the first pass after it may come up to 0.8 s later
+    // and the agreeing one 0.8 s after that.
+    assert!(*at <= Duration::from_millis(9_000), "final at {at:?}");
+    assert_no_partial_left_hanging(&events);
 }
 
 #[tokio::test]
@@ -1059,6 +1098,7 @@ async fn a_transcript_that_keeps_growing_is_committed_only_at_the_hard_bound() {
     assert!(*at >= Duration::from_secs(10), "committed early at {at:?}: {text}");
     assert!(text.split(' ').count() >= 15, "{text}");
     assert_eq!(recognizer.lock().unwrap().most, 1);
+    assert_no_partial_left_hanging(&events);
 }
 
 #[tokio::test]
@@ -1068,6 +1108,7 @@ async fn music_heard_only_as_tags_never_becomes_a_command() {
     let recognizer = fake_recognizer(listener, Duration::from_millis(150), |_| " *upbeat music*\n".into());
     let events = listen(stt.as_ref(), music(25), &quick_turns()).await;
     assert!(finals(&events).is_empty(), "{events:?}");
+    assert_no_partial_left_hanging(&events);
     let recognizer = recognizer.lock().unwrap();
     assert_eq!(recognizer.most, 1);
     // At most one pass per 0.8 s of open turn.
@@ -1075,14 +1116,27 @@ async fn music_heard_only_as_tags_never_becomes_a_command() {
 }
 
 #[tokio::test]
-async fn music_guesses_that_never_grow_are_not_committed() {
+async fn music_guesses_that_change_from_pass_to_pass_are_never_committed() {
     let (stt, listener) = local_base().await;
-    // What Whisper answers music with, varying with the clip.
+    // What Whisper answers music with: a different guess each pass (passes
+    // are 0.8 s apart, so each one falls on the next guess).
     fake_recognizer(listener, Duration::from_millis(20), |clip| {
-        ["Thank you.", "Okay.", "so", "Thank you.", "you"][clip.len() / 6_400 % 5].into()
+        ["Thank you.", "Okay.", "so", "you"][clip.len() / 12_800 % 4].into()
     });
     let events = listen(stt.as_ref(), music(25), &quick_turns()).await;
     assert!(finals(&events).is_empty(), "{events:?}");
+    assert_no_partial_left_hanging(&events);
+}
+
+#[tokio::test]
+async fn the_same_music_guess_turn_after_turn_is_never_committed() {
+    let (stt, listener) = local_base().await;
+    // Whisper giving music the same short answer every time; no turn opens
+    // after idle room, so none of them is a voice starting.
+    fake_recognizer(listener, Duration::from_millis(20), |_| "Thank you.".into());
+    let events = listen(stt.as_ref(), music(30), &quick_turns()).await;
+    assert!(finals(&events).is_empty(), "{events:?}");
+    assert_no_partial_left_hanging(&events);
 }
 
 // Local patch: offline replay of real room audio with music playing, from
@@ -1099,6 +1153,10 @@ async fn music_guesses_that_never_grow_are_not_committed() {
 #[ignore = "needs the local whisper.cpp server and research/voice/room-dump"]
 async fn replay_commands_over_music_commit_soon_after_the_last_word() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("research/voice/room-dump");
+    if !dir.join("1797777969150-commit-10000ms.wav").exists() {
+        eprintln!("skipped: the room recordings in {} are gone", dir.display());
+        return;
+    }
     let read = |name: &str| -> Vec<i16> {
         let bytes = std::fs::read(dir.join(name)).unwrap();
         let at = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
