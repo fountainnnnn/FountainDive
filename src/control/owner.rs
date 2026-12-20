@@ -1336,7 +1336,8 @@ impl Owner {
                     let previews = if let Some(run) = &mut self.block {
                         run.preview(preview.take(), &frame.monitors);
                         if let Some(next) = run.next() {
-                            self.admit(next, reply);
+                            let observation = run.observation_id();
+                            self.admit(next, reply, observation);
                             return;
                         }
                         run.take_previews()
@@ -1704,10 +1705,14 @@ impl Owner {
             self.execute(update, reply, None);
             return;
         }
+        // Local patch: the screenshot the call refers to; element numbers are
+        // read in the list that went with it.
+        let mut observation = envelope.observation_id;
         let update = if let Update::Block(block) = update {
             let block_obs = envelope
                 .observation_id
                 .or_else(|| self.local_observation_id());
+            observation = block_obs;
             // Local patch: a block the model is still writing comes with a
             // feed for its remaining steps.
             let feed = (reply.tool.is_some() && reply.caller.is_none())
@@ -1719,7 +1724,7 @@ impl Owner {
         } else {
             update
         };
-        self.admit(update, reply);
+        self.admit(update, reply, observation);
     }
 
     fn finish_step(
@@ -1787,8 +1792,9 @@ impl Owner {
     ) {
         match flow {
             std::ops::ControlFlow::Continue(Some(next)) => {
+                let observation = run.observation_id();
                 self.block = Some(run);
-                self.admit(next, reply);
+                self.admit(next, reply, observation);
             }
             std::ops::ControlFlow::Continue(None) => {
                 let feed = run.feed().expect("only a streamed block waits");
@@ -1840,16 +1846,29 @@ impl Owner {
             .note = Some(note);
     }
 
-    fn admit(&mut self, mut update: Update, reply: Destination) {
+    /// `observation`: the screenshot the call (or its action block) refers to.
+    fn admit(&mut self, mut update: Update, reply: Destination, observation: Option<u64>) {
         if !self.permits(&reply.origin) {
             self.finish_step(reply, None, Ok(self.nack("Execution authority expired")));
             return;
         }
         ControlValidation::normalize(&mut update);
-        // Local patch: an element number means the element in the list the
-        // model saw; the gate below judges that element's own label.
-        let shown = self.dialogue.as_ref().and_then(|d| d.elements.clone());
-        if let Err(reason) = element::bind(&mut update, shown.as_deref()) {
+        // Local patch: an element number means the element in the list that
+        // went with the screenshot the call refers to (was: the newest list,
+        // which may have been rebuilt since the model chose the number). A
+        // newer list showing something else under that number refuses the
+        // step. The gate below judges the element's own label.
+        let lists = self.dialogue.as_ref().map(|d| &d.elements);
+        let newer: Vec<_> = lists
+            .and_then(|lists| lists.held().cloned())
+            .into_iter()
+            .chain(
+                self.last
+                    .as_ref()
+                    .and_then(|frame| crate::desktop::elements::for_frame(&frame.frame)),
+            )
+            .collect();
+        if let Err(reason) = element::bind(&mut update, lists, observation, &newer) {
             self.finish_step(reply, None, Ok(ResultMsg::Failed(reason)));
             return;
         }

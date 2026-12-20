@@ -221,9 +221,10 @@ pub(super) struct Dialogue {
     held_back: VecDeque<Option<Result<BrainEvent, ModelError>>>,
     pub input: mpsc::Sender<BrainInput>,
     _cancel: tokio_util::sync::DropGuard,
-    /// Local patch: the element list that went with the latest screenshot
-    /// sent to the model; element numbers in its tool calls refer to it.
-    pub(super) elements: Option<Arc<crate::desktop::elements::ElementTable>>,
+    /// Local patch: the element lists that went with the screenshots sent
+    /// to the model; an element number in a tool call refers to the list of
+    /// the screenshot named in the call's envelope.
+    pub(super) elements: super::super::element::ElementLists,
 }
 
 impl Dialogue {
@@ -530,12 +531,11 @@ impl Dialogue {
         self.flush_input();
     }
 
-    /// Local patch: a frame without a list (none was built) leaves the
-    /// previous list in force, as the model's conversation does.
+    /// Local patch: remember the list (if any) that goes with this frame. A
+    /// frame without one leaves the previous list in force, as the model's
+    /// conversation does.
     fn note_elements(&mut self, observation: &Observation) {
-        if let Some(table) = crate::desktop::elements::for_frame(&observation.frame) {
-            self.elements = Some(table);
-        }
+        self.elements.offer(observation);
     }
 
     fn feedback_consumed(&self) -> bool {
@@ -1995,7 +1995,7 @@ and what the user is doing now say] {text}",
             dormant: false,
             held: false,
             held_back: VecDeque::new(),
-            elements: None,
+            elements: Default::default(),
         }
     }
 
@@ -2343,6 +2343,8 @@ and what the user is doing now say] {text}",
                             if observation_id == frame.observation_id && brain.frames.visible_id(observation_id, revision).is_none())
                     });
                     brain.frames.acknowledge(delivery);
+                    // Local patch: which element list reached the model.
+                    brain.elements.delivered(delivery);
                     if let Some(frame) = skipped
                         && brain
                             .frames
@@ -2368,6 +2370,9 @@ and what the user is doing now say] {text}",
                         .frames
                         .begin_epoch(self.last.as_ref(), self.status.scene_revision);
                     brain.epoch = Some(started);
+                    // Local patch: a new epoch may start from an empty
+                    // history, without the old element list.
+                    brain.elements.new_epoch();
                     brain.flush_memory();
                 }
             }
@@ -2746,10 +2751,13 @@ impl Owner {
     /// seconds ago, and a wake word is configured: speech without it is then
     /// presumed to be that sound. Unknown (no detector, or macOS before 14.2)
     /// counts as not playing. Also the status flag for the pill ("Say 'Hey
-    /// Dive' while media plays").
+    /// Dive' while media plays"). `FOUNTAINDIVE_MEDIA_GATE=off` (testing
+    /// only) makes it always false; turns without the wake word still count
+    /// as overheard for the send confirmation.
     pub(super) fn media_playing(&self) -> bool {
         const GRACE: std::time::Duration = std::time::Duration::from_secs(2);
-        self.config.wake_enabled
+        self.config.media_gate
+            && self.config.wake_enabled
             && self
                 .audio
                 .as_ref()

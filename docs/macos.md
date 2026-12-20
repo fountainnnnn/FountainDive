@@ -16,7 +16,7 @@ How FountainDive captures the screen, handles permissions and listens on macOS. 
 
 ## Speech while other apps play sound
 
-With a wake word configured, FountainDive checks whether another app is playing sound (CoreAudio process objects, macOS 14.2 or later; polled four times a second off the control loop). While one is, and for two seconds after it stops, speech without the wake word is presumed to be that audio and starts nothing; "stop" still stops a running task. On older macOS this check reports nothing and speech is handled as before. Separately, a turn started or steered by speech without the wake word always asks before sending, including prompts to AI assistants.
+With a wake word configured, FountainDive checks whether another app is playing sound (CoreAudio process objects, macOS 14.2 or later; polled four times a second off the control loop). While one is, and for two seconds after it stops, speech without the wake word is presumed to be that audio and starts nothing; "stop" still stops a running task. On older macOS this check reports nothing and speech is handled as before. For automated spoken tests only, `FOUNTAINDIVE_MEDIA_GATE=off` turns this presumption off (see [configuration.md](configuration.md#testing-switches)). Separately, a turn started or steered by speech without the wake word always asks before sending, including prompts to AI assistants.
 
 ## Numbered elements (accessibility)
 
@@ -24,8 +24,10 @@ With Accessibility allowed, each screenshot the model gets comes with a numbered
 
 - The list is built off the control loop within 150 ms and at most 150 controls, skipping anything scrolled out of view; a hung app returns what was read so far. Password fields are listed without their value and never written.
 - Only the latest list stays in the conversation. An unchanged list is not sent again, and an app that exposes fewer than three controls (canvas apps, games) gets one line saying to use coordinates.
+- A number is read in the list that came with the screenshot the model was looking at when it chose it, not in whatever list is newest. If a newer list (for example after an earlier step in the same reply) shows a different control under that number, or the screenshot is no longer known, nothing happens and the model is told to look again.
 - Before acting, the element is read again. If it is gone, renamed, has moved, or its app or window is no longer in front, nothing happens and the model gets a new screenshot and list.
-- `press` uses the element's own action (AXPress) and falls back to a real click at its centre; `set_value` writes the field's value and falls back to focusing it and typing. Pressing an element is gated exactly like a click on a control with that label: "Send", "Delete" and the like ask first.
+- `press` uses the element's own action (AXPress) and falls back to a real click at its centre; `double_click` clicks twice; `right_click` opens its menu (AXShowMenu) or right-clicks. `focus` sets keyboard focus (AXFocused); if the element cannot take it, only a text field, text area, search field, combo box or date field is clicked instead, and anything else is refused without a click. `set_value` works only on those text-entry controls: it writes the value and falls back to focusing the field and typing.
+- Every verb that can click or activate an element (`press`, `double_click`, `right_click`, `focus`) is gated exactly like a click on a control with that label: "Send", "Delete" and the like ask first, including inside an `action_block`, and the send check judges them like clicks. Text from `set_value` is judged like typed text, so a newline in it asks like pressing Return.
 - `FOUNTAINDIVE_ELEMENTS=off` turns the lists off, for comparing runs.
 
 ## Verified on Apple Silicon

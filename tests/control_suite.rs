@@ -6949,14 +6949,19 @@ async fn a_takeover_into_another_window_does_not_resume_and_the_task_expires() {
 
 /// Local patch: a listener with the wake word "Dive" configured.
 async fn wake_listener() -> (Arc<Recorder>, ControlHandle) {
+    wake_listener_with(ControlConfig {
+        wake_enabled: true,
+        wake_words: vec!["Dive".into()],
+        ..config()
+    })
+    .await
+}
+
+async fn wake_listener_with(config: ControlConfig) -> (Arc<Recorder>, ControlHandle) {
     let recorder = Recorder::listening(false);
     let io = recorder.io.clone();
     let control = start_control(
-        ControlConfig {
-            wake_enabled: true,
-            wake_words: vec!["Dive".into()],
-            ..config()
-        },
+        config,
         io.clone(),
         recorder.clone(),
         Some(io.clone()),
@@ -7006,6 +7011,34 @@ async fn speech_without_the_wake_word_starts_nothing_while_media_plays() {
         .push(Ok(Final("Dive, what is on screen".into())));
     until_inputs(io, 2).await;
     assert_eq!(said(io), ["what is on screen"]);
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+/// Local patch: FOUNTAINDIVE_MEDIA_GATE=off (a testing switch for spoken
+/// tests played through the Mac's own speakers) lets speech without the wake
+/// word through while media plays. The turn still counts as overheard, so
+/// its sends ask first.
+#[tokio::test]
+async fn with_the_media_gate_off_speech_without_the_wake_word_counts_while_media_plays() {
+    use fountaindive::models::SpeechEvent::*;
+    let (recorder, control) = wake_listener_with(ControlConfig {
+        wake_enabled: true,
+        wake_words: vec!["Dive".into()],
+        media_gate: false,
+        ..config()
+    })
+    .await;
+    let io = &recorder.io;
+    *io.front_app.lock().unwrap() = Some("Claude".into());
+    io.media(true, Duration::ZERO);
+    recorder.recognition.push(Ok(Final("Send it.".into())));
+    until_inputs(io, 2).await;
+    let said = said(io);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("[Said near the Mac without your name") && said[0].ends_with("Send it."));
+    // Return in an AI assistant asks on an overheard turn, as with the gate on.
+    queue_brain_update(io, &control, press_return()).await;
+    until_state(&control, SessionState::Reviewing).await;
     assert!(io.applied.lock().unwrap().is_empty());
 }
 

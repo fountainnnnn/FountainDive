@@ -89,6 +89,8 @@ pub struct Harness {
     pub elements: Mutex<Vec<elements::Element>>,
     /// Local patch: native element actions, by element handle.
     pub element_calls: Mutex<Vec<(u64, elements::ElementCall)>>,
+    /// Local patch: no element takes native keyboard focus (AXFocused).
+    pub focus_unsupported: AtomicBool,
 }
 
 /// Local patch: the wake-word pre-filter calls a paid remote model when a
@@ -350,7 +352,7 @@ impl DesktopBackend for Harness {
             let supported = match &call {
                 ElementCall::Press => element.actions.press,
                 ElementCall::ShowMenu => element.actions.show_menu,
-                ElementCall::Focus => true,
+                ElementCall::Focus => !self.focus_unsupported.load(Ordering::Relaxed),
                 ElementCall::SetValue(_) => element.actions.settable_value,
             };
             self.element_calls

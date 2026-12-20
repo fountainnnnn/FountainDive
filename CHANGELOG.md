@@ -7,6 +7,11 @@ All notable changes to FountainDive. Versions follow [Semantic Versioning](https
 ### Added
 - Speech over music or other voices: when the room hides the pause after a sentence, the growing clip is transcribed about once a second and the utterance ends when the words stop changing, instead of waiting for the 10-second bound. On recordings from a room with music, the final text arrived 1.0–2.0 s after the last word. Music-only stretches no longer produce stray transcripts. Quiet rooms use the acoustic pause as before.
 - Numbered accessibility elements: each screenshot comes with a list of the controls in the app in front, and the new `element` tool (also usable inside `action_block`) presses, focuses or fills one by number instead of clicking at guessed coordinates. The element is checked again before acting, and send, submit and delete controls still ask first. See [docs/macos.md](docs/macos.md).
+- `FOUNTAINDIVE_MEDIA_GATE=off`, a testing switch that stops presuming speech without the wake word is media while other apps play sound, for spoken tests played through the Mac's own speakers. On by default. See [docs/configuration.md](docs/configuration.md#testing-switches).
+
+### Security
+- Element `focus` could click a control without confirmation. When an element could not take keyboard focus, `focus` fell back to a real click, but the confirmation rules and the send check did not treat it as a click, so `focus` on a "Send" or "Delete" button pressed it unconfirmed. `focus` is now gated like a click on a control with that label, and it only ever clicks text-entry controls (text field or area, search field, combo box, date field); any other control that cannot take focus is refused without a click.
+- An element number could resolve to a different control than the one the model chose. Numbers were read in the newest element list, which can be rebuilt between the screenshot the model looked at and its tool call (an earlier step in the same reply, a refresh, speech mid-task). Numbers are now read in the list that went with the screenshot named in the call, and the step is refused if a newer list shows something else under that number or that screenshot is no longer known.
 
 ## [0.5.0] - 2026-12-21
 

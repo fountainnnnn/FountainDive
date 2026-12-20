@@ -101,6 +101,12 @@ Two environment variables, read once when the engine starts. Both are off by def
 
 Measured on 2026-12-21 with eight typed end-to-end tasks on an M-series Mac (one run each, model `meta/muse-ember-1.1`): with streamed dispatch on, 6 of 8 tasks passed in 295 s against 7 of 8 in 296 s with it off, and a Calculator task took 24 actions instead of 11, so it stays off by default. The capture stream made the first frame after an action about 75 ms slower (194 ms against 119 ms mean), so it stays off too. In the same comparison, numbered elements (on by default, see [macos.md](macos.md)) passed 8 of 8 in 167 s.
 
+## Testing switches
+
+Read once when the engine starts. Not for everyday use.
+
+- `FOUNTAINDIVE_MEDIA_GATE=off`: stop presuming that speech without the wake word is the sound other apps are playing (see [macos.md](macos.md)). This is for automated spoken tests that play their test voice through the Mac's own speakers, which the presumption rightly treats as media. **Warning:** with it off, audio the Mac itself plays (a video, a call, music with vocals) can be heard as speech and start or steer a task. Turns started or steered without the wake word still ask before sending. Default: on.
+
 ## Checking your config
 
 Run `fountaindive config show --json` to verify the resolved providers and role bindings.

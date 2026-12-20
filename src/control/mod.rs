@@ -237,7 +237,8 @@ pub enum ElementVerb {
     DoubleClick,
     /// Its context menu (AXShowMenu), else a right click at its centre.
     RightClick,
-    /// Keyboard focus.
+    /// Keyboard focus (AXFocused). Only a text-entry element is clicked when
+    /// it cannot be focused natively; anything else is refused.
     Focus,
     /// Replace a text field's value.
     SetValue,
@@ -254,9 +255,18 @@ impl ElementVerb {
         }
     }
 
-    /// Whether it ends in a click, for the send check.
+    /// Whether it can end in a click or activate the element, for the send
+    /// check and the review rule: judged exactly like a click on a control
+    /// with the element's label. Local patch: focus counts too, because it
+    /// can fall back to a real click (was: press-like verbs only, which let
+    /// `focus` on a "Send" button click it unconfirmed). Matched
+    /// exhaustively, so a new verb has to be placed on one side.
     pub fn clicks(self) -> bool {
-        matches!(self, Self::Press | Self::DoubleClick | Self::RightClick)
+        match self {
+            Self::Press | Self::DoubleClick | Self::RightClick | Self::Focus => true,
+            // Only into an element that takes text; judged like typed text.
+            Self::SetValue => false,
+        }
     }
 }
 
@@ -501,6 +511,41 @@ pub struct ControlConfig {
     /// Local patch: keep a fresh frame ready while acting
     /// (`FOUNTAINDIVE_CAPTURE_STREAM`).
     pub capture_stream: bool,
+    /// Local patch: speech without the wake word is ignored while other apps
+    /// play sound. On unless `FOUNTAINDIVE_MEDIA_GATE=off`, a testing switch
+    /// for spoken tests whose voice comes out of the Mac's own speakers. The
+    /// stricter send confirmation for turns without the wake word is not
+    /// affected.
+    pub media_gate: bool,
+}
+
+/// Local patch: `FOUNTAINDIVE_MEDIA_GATE`, read once. Only `off` (or `0`,
+/// `false`, `no`) turns the media presumption off.
+fn media_gate() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| media_gate_from(std::env::var("FOUNTAINDIVE_MEDIA_GATE").ok().as_deref()))
+}
+
+fn media_gate_from(value: Option<&str>) -> bool {
+    !value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "off" | "0" | "false" | "no"
+        )
+    })
+}
+
+#[cfg(test)]
+mod media_gate_switch {
+    #[test]
+    fn only_an_explicit_off_turns_the_media_gate_off() {
+        for off in ["off", "OFF", " 0 ", "false", "no"] {
+            assert!(!super::media_gate_from(Some(off)), "{off}");
+        }
+        for on in [None, Some(""), Some("on"), Some("1"), Some("of")] {
+            assert!(super::media_gate_from(on), "{on:?}");
+        }
+    }
 }
 
 const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(1000); // local patch: was 350
@@ -546,6 +591,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             settle_limit: settle::DEFAULT_LIMIT,
             stream_dispatch: feed::switch(),
             capture_stream: stream::switch(),
+            media_gate: media_gate(),
         }
     }
 }
