@@ -1,0 +1,9 @@
+Original macOS app icon, square 1:1, 1024x1024, for an AI assistant called FountainDive. Production-quality, made by a senior icon designer.
+
+Background: a full-bleed squircle tile with a smooth gradient from soft lilac (#c4b5fd) at the top to rich violet (#7c3aed) at the bottom, very subtle, no texture. Pure white outside the tile, standard Apple icon-grid margin.
+
+Main shape: a large, soft, puffy cloud badge centred in the tile, made of six round lobes evenly spaced around a centre, like a scalloped rosette. It looks frosted and luminous: milky lavender-white edges glowing softly, fading to a deeper purple and indigo glow in the middle, with a gentle inner shadow so it feels pillowy and slightly 3D, and a thin bright rim of light around its outline.
+
+Centre: a bold, chunky pointer cursor in very dark aubergine (#1a0b2e), rounded triangular arrowhead with softened, rounded corners, pointing up and to the left, sitting slightly left of centre, with a soft dark glow beneath it.
+
+Style: soft, calm, premium, Apple-like glassmorphism, crisp at small sizes, lots of breathing room. No text, no letters, no stars, no sparkles, no extra objects, no logos, no watermark.

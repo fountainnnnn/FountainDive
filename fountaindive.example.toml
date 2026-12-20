@@ -1,0 +1,116 @@
+# FountainDive configuration schema v1.
+# Run with: fountaindive run --config fountaindive.example.toml
+# Keep credentials in your environment or ~/.config/fountaindive/env.
+# The selected brain receives commands and screen captures.
+version = 1
+
+# Shared provider with per-role model overrides (no provider-level model forced).
+[providers.shared]
+kind = "deepseek-chat"
+endpoint = "https://api.deepseek.com"
+api_key_env = "DEEPSEEK_API_KEY"
+credential_name = "work"
+thinking = false
+
+[routing]
+speech = "disabled"
+brain = { provider = "shared", model = "deepseek-chat" }
+decide = "local"
+motor = "direct"
+verify = { provider = "shared", model = "deepseek-reasoner" }
+
+[control]
+model_timeout_secs = 60
+action_block_enabled = false
+
+[ui]
+locale = "en"
+hud_scale = 1.0
+
+# --- Optional provider templates (uncomment and select in [routing]) ---
+
+# Gemini Live (voice + screen): set speech = "passthrough", brain = "live".
+# [providers.live]
+# kind = "gemini-live"
+# model = "gemini-4-live"
+# api_key_env = "GEMINI_API_KEY"
+
+# Qwen Omni Realtime (voice + screen): set speech = "passthrough", brain = "qwen".
+# [providers.qwen]
+# kind = "qwen-omni-realtime"
+# model = "qwen3.8-omni-flash-realtime"
+# region = "beijing"
+# workspace_id = "<your-workspace-id>"
+# api_key_env = "DASHSCOPE_API_KEY"
+
+# Any OpenAI-compatible API (explicit model ID required):
+# [providers.openai_compat]
+# kind = "openai-compat"
+# endpoint = "https://api.example.com/v1"
+# model = "<your-model-id>"
+# api_key_env = "OPENAI_API_KEY"
+
+# Anthropic Messages (explicit model ID required):
+# `thinking = true` enables manual extended thinking with a token budget for
+# Claude models that support it. Adaptive-thinking models should leave it unset;
+# `thinking = false` omits the field and does not force thinking off on models
+# that think by default.
+# reasoning_effort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+# selects the thinking budget.
+# [providers.claude]
+# kind = "anthropic"
+# model = "<your-model-id>"
+# api_key_env = "ANTHROPIC_API_KEY"
+# thinking = true
+# reasoning_effort = "medium"
+
+# Gemini HTTP (explicit model ID required):
+# [providers.gemini_http]
+# kind = "gemini-http"
+# model = "<your-model-id>"
+# api_key_env = "GEMINI_API_KEY"
+
+# Local Ollama (explicit local model tag required, no API key needed):
+# For models that support disabling thinking, `thinking = false` sends
+# `think: false`; some models may instead use their lowest thinking level.
+# `reasoning_effort` accepts "low", "medium", "high" or "none" ("none" sends
+# `think: false`). Precedence: `thinking = false` first, then
+# `reasoning_effort`, then `thinking = true` (sends `think: true`). Leave both
+# unset for the model default. This applies to the `brain` role only; other
+# Ollama roles do not send `think` yet.
+# [providers.local_ollama]
+# kind = "ollama"
+# endpoint = "http://127.0.0.1:11434"
+# model = "<your-local-model>"
+# thinking = false
+
+# Local / OpenAI-compatible Whisper STT (whisper.cpp, faster-whisper, LocalAI):
+# Set speech = "whisper" and pair with any brain.
+# [providers.whisper]
+# kind = "openai-transcribe"
+# endpoint = "http://127.0.0.1:8080/v1"
+# model = "whisper-1"
+
+# Local grounding worker (one GPU worker at a time; test before enabling clicks):
+# [providers.grounder]
+# kind = "openai-grounding"
+# endpoint = "http://127.0.0.1:8001/v1"
+# model = "<your-grounding-model>"
+
+# Local Dexter VLA motor worker:
+# [providers.dexter]
+# kind = "vla-msgpack"
+# endpoint = "ws://127.0.0.1:8765/ws"
+# model = "SteelmanLabs/Dexter-1-0.8B"
+
+# Local VLX / SystemOne decider & verifier:
+# [providers.vlx]
+# kind = "systemone"
+# endpoint = "http://127.0.0.1:8000/v1/systemone"
+# model = "omlab/VLX-Decide-1.0-2B"
+#
+# Use the visual verifier only when local OS checks are inconclusive:
+# [providers.os_then_vlx]
+# kind = "os_then_vlx"
+# endpoint = "http://127.0.0.1:8000/v1/systemone"
+# model = "omlab/VLX-Decide-1.0-2B"

@@ -1,0 +1,83 @@
+[package]
+name = "fountaindive"
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Native Rust real-time voice and vision desktop control agent"
+license = "MIT"
+
+[features]
+default = ["tray"]
+tray = ["dep:zbus", "zbus/service"]
+wayland = [
+    "dep:bitflags",
+    "dep:libc",
+    "dep:wayland-backend",
+    "dep:wayland-client",
+    "dep:wayland-protocols",
+    "dep:wayland-scanner",
+    "dep:zbus",
+]
+
+[dependencies]
+base64 = "0.23"
+clap = { version = "4", features = ["derive"] }
+cosmic-text = "0.19"
+crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
+csv = "1"
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "stream"] }
+rmp-serde = "1"
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+serde_json = "1"
+sys-locale = "0.3.2"
+thiserror = "2"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-std", "io-util", "net", "signal", "fs"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = "1"
+toml_edit = "0.25"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "smallvec", "tracing-log"] }
+unicode-segmentation = "1.14"
+unicode-width = "0.2.3"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+bitflags = { version = "2", optional = true }
+libc = { version = "0.2", optional = true }
+wayland-backend = { version = "0.3", optional = true }
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols = { version = "0.32", optional = true, features = ["client", "unstable"] }
+wayland-scanner = { version = "0.31", optional = true }
+x11rb = { version = "0.14", default-features = false, features = ["randr", "render", "shape", "xfixes", "xinput", "xtest", "xkb", "composite", "shm", "image"] }
+zbus = { version = "6.6", optional = true, default-features = false, features = ["tokio"] }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+cpal = "0.18.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = "0.25"
+foreign-types = "0.5"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros", "net", "time", "test-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+
+[build-dependencies]
+cc = "1.14"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

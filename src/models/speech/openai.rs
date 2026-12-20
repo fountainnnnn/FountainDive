@@ -1,0 +1,1752 @@
+//! Transcriptions take a file, not an unbounded microphone stream. End a WAV
+//! on trailing silence or at the segment limit, and flush the final partial WAV.
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use futures::StreamExt;
+use uuid::Uuid;
+
+use super::{Ctx, Input, ModelError, Output, Pcm, ProfileConfig, Speech, SpeechEvent};
+use crate::models::brain::transport::{Events, Transport, invalid_response, output};
+use crate::models::exchange::{
+    bounded::{BoundedWire, Reports},
+    usage::Billing,
+};
+
+const RATE: usize = 16_000;
+const BLOCK: usize = RATE / 50;
+const PRE_ROLL: usize = 4 * BLOCK; // 80 ms, including the first loud block
+const MIN_FLOOR: f32 = 160.0;
+const MAX_FLOOR: f32 = 512.0;
+const MAX_SAMPLES: usize = RATE * 30;
+const SILENCE: usize = RATE * 2 / 5;
+// Local patch: live (controlled) capture in a room that is not quiet. The
+// 512 cap above still bounds the unconfirmed cold-start peaks and the whole
+// floor of file (uncontrolled) capture; a live floor can follow a loud room.
+const MAX_AMBIENT: f32 = 12_000.0;
+// Above a floor of ~670 (onset) or ~750 (voice), a fixed ratio would demand
+// shouting. There, speech must add this much RMS power over the background
+// and lift the level at least +3 dB (onset) or +2 dB (voice) above it.
+const ONSET_EXCESS: f32 = 2_000.0;
+const VOICE_EXCESS: f32 = 1_500.0;
+const SUSTAIN_EXCESS: f32 = 1_000.0;
+// Within +2 dB of the floor: no evidence of a voice.
+const NEAR_NOISE: f32 = 1.25;
+// A speculative upload waits this much longer than the longest pause so far.
+const EARLY_MARGIN: usize = 3 * BLOCK;
+// A run shorter than this (a knock, a click) does not restart a live pause.
+const HOLD: usize = 3 * BLOCK;
+// Least voiced audio a live clip needs before it is sent at all.
+const SEND_MIN: usize = RATE / 5;
+// ln(3 / 1.25): what one block at the classic 3x onset level contributes.
+const SOFT_STEP: f32 = 0.875_468_7;
+// In-utterance noise: the quietest 100 ms of the last 1.5 s (minimum
+// statistics). Before 1.5 s of history, the idle floor stands in.
+const NOISE_SPAN: usize = RATE * 3 / 2;
+const NOISE_SMOOTH: usize = 5;
+// No pause within 10 s: commit what was heard (never drop it) and relearn.
+const HARD_BOUND: usize = RATE * 10;
+// Pre-roll kept ahead of a live turn.
+const LIVE_PRE_ROLL: usize = RATE;
+// A live floor this loud (about a voice at the laptop) stops gating onset.
+const CHUNKED_FLOOR: f32 = 4_000.0;
+// At most this much audio per utterance goes out as speculative uploads.
+const SPECULATIVE_BUDGET: usize = RATE * 6;
+// Local patch: transcript-stability endpointing (see `Room`, `Rolling`).
+const ROLL_AFTER: usize = RATE * 6 / 5;
+const ROLL_EVERY: usize = RATE * 4 / 5;
+const ROLL_LATE: usize = RATE * 3;
+const ROLL_MAX: usize = 12;
+const ROOM_MEMORY: usize = RATE * 30;
+const ROLL_APART: usize = RATE * 4 / 5;
+const ROLL_IDLE: usize = 3;
+const HEARD_CAP: usize = 32;
+const HEARD_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn onset_threshold(floor: f32) -> f32 {
+    (3.0 * floor).min((1.4 * floor).max(floor.hypot(ONSET_EXCESS)))
+}
+
+fn voice_threshold(noise: f32) -> f32 {
+    (2.0 * noise).min((1.25 * noise).max(noise.hypot(VOICE_EXCESS)))
+}
+
+// Local patch: hysteresis. Once a live turn is open, a block holds it open
+// at +4 dB over the background (+2.3 dB, or 1,000 RMS of added power, in a
+// loud room), so the soft words of a sentence spoken from across the desk
+// do not end it at 2x. Starting a turn and sending a clip still need 2x.
+fn sustain_threshold(noise: f32) -> f32 {
+    (1.6 * noise).min((1.3 * noise).max(noise.hypot(SUSTAIN_EXCESS)))
+}
+
+fn stream_rejected(message: &str) -> bool {
+    let status = message
+        .split_once(" (")
+        .map_or(message, |(status, _)| status);
+    matches!(status, "HTTP 400" | "HTTP 422" | "HTTP 501")
+}
+
+#[derive(Clone)]
+pub(super) struct Transcriber {
+    billing: Billing,
+    local: bool,
+    transport: Transport,
+    model: String,
+    streaming: Arc<AtomicBool>,
+    // Local patch: FOUNTAINDIVE_DUMP_AUDIO=<dir> keeps every clip sent.
+    dump: Option<Arc<std::path::Path>>,
+}
+
+impl Transcriber {
+    pub fn new(
+        profile: &ProfileConfig,
+        key: Option<&str>,
+        billing: Billing,
+    ) -> Result<Self, ModelError> {
+        let endpoint = profile.endpoint_url()?;
+        let transport = Transport::new(endpoint, key, "authorization")?;
+        if transport.websocket() {
+            return Err(ModelError::Config(
+                "Transcription requires an HTTP endpoint".into(),
+            ));
+        }
+        let model = profile
+            .model_id()
+            .ok_or_else(|| ModelError::Config("Transcription requires a model".into()))?;
+        Ok(Self {
+            billing,
+            local: url::Url::parse(endpoint)
+                .ok()
+                .is_some_and(|url| match url.host() {
+                    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                    Some(url::Host::Domain("localhost")) => true,
+                    _ => false,
+                }),
+            transport,
+            // Local patch: Whisper models (local or hosted) answer in one piece.
+            streaming: Arc::new(AtomicBool::new(!model.contains("whisper"))),
+            model,
+            dump: std::env::var_os("FOUNTAINDIVE_DUMP_AUDIO")
+                .filter(|dir| !dir.is_empty())
+                .map(|dir| Arc::from(std::path::Path::new(&dir))),
+        })
+    }
+
+    async fn transcribe(
+        &self,
+        ctx: &Ctx,
+        pcm: &[i16],
+        events: &Events<SpeechEvent>,
+        kind: &str,
+    ) -> Result<(), ModelError> {
+        let dumped = self.dump.as_deref().and_then(|dir| dump_clip(dir, kind, pcm));
+        // Local patch: a transcription that never answers must not freeze
+        // listening; give up after 15 s and keep going.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            self.transcribe_inner(ctx, pcm, events),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            tracing::warn!("transcription timed out; listening continues");
+            Err(ModelError::Transport("transcription timed out".into()))
+        });
+        // A clip with no sidecar was abandoned (a retracted early upload).
+        if let Some(stem) = dumped {
+            let note = match &result {
+                Ok(text) => text.clone(),
+                Err(error) => format!("[error] {error}"),
+            };
+            if let Err(error) = std::fs::write(stem.with_extension("txt"), note) {
+                tracing::warn!("could not write the audio dump sidecar: {error}");
+            }
+        }
+        result.map(drop)
+    }
+
+    async fn transcribe_inner(
+        &self,
+        ctx: &Ctx,
+        pcm: &[i16],
+        events: &Events<SpeechEvent>,
+    ) -> Result<String, ModelError> {
+        let try_stream = self.streaming.load(Ordering::Relaxed);
+        let send = async |stream| {
+            let boundary = Uuid::new_v4().simple().to_string();
+            let request = self
+                .transport
+                .post("/audio/transcriptions")
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(multipart(&boundary, &self.model, pcm, stream));
+            BoundedWire::start(ctx, &self.billing, Reports::Cumulative(None), || request)
+                .await
+                .map_err(|e| e.error)
+        };
+        let (mut records, retried_without_streaming) = match send(try_stream).await {
+            Ok(records) => (records, false),
+            Err(ModelError::Transport(ref msg)) if try_stream && stream_rejected(msg) => {
+                (send(false).await?, true)
+            }
+            Err(error) => return Err(error),
+        };
+        let mut text = String::new();
+        while let Some(record) = records.next().await.map_err(|e| e.error)? {
+            match record["type"].as_str() {
+                Some("transcript.text.delta") => {
+                    text.push_str(record["delta"].as_str().ok_or_else(invalid_response)?);
+                    events.emit(SpeechEvent::Partial(text.clone())).await?;
+                }
+                Some("transcript.text.done") | None => {
+                    let final_text = spoken_text(&record).ok_or_else(invalid_response)?;
+                    if retried_without_streaming {
+                        self.streaming.store(false, Ordering::Relaxed);
+                    }
+                    events.emit(SpeechEvent::Final(final_text.clone())).await?;
+                    events.emit(SpeechEvent::SpeechEnded).await?;
+                    return Ok(final_text);
+                }
+                _ => {}
+            }
+        }
+        Err(ModelError::Protocol(
+            "Transcription ended without final text".into(),
+        ))
+    }
+}
+
+// Local patch: a reply that carries segments (verbose_json, or a server
+// that adds them) may mark some as silent; drop those (OpenAI's reference
+// rule: no_speech_prob > 0.6 and avg_logprob < -1). Plain JSON keeps
+// `text` as is. verbose_json is not requested: on the local whisper.cpp
+// server it nearly doubled the time per clip (0.77 s to 1.46 s for a 2.9 s
+// sentence) and its no_speech_prob was ~1e-9 even for pure noise.
+fn spoken_text(record: &serde_json::Value) -> Option<String> {
+    let text = record["text"].as_str()?;
+    let Some(segments) = record["segments"].as_array() else {
+        return Some(text.into());
+    };
+    let silent = |segment: &serde_json::Value| {
+        segment["no_speech_prob"].as_f64().is_some_and(|p| p > 0.6)
+            && segment["avg_logprob"].as_f64().is_some_and(|p| p < -1.0)
+    };
+    if !segments.iter().any(silent) {
+        return Some(text.into());
+    }
+    Some(
+        segments
+            .iter()
+            .filter(|segment| !silent(segment))
+            .filter_map(|segment| segment["text"].as_str())
+            .collect::<String>(),
+    )
+}
+
+// Local patch: FOUNTAINDIVE_DUMP_AUDIO debugging aid. Writes the clip as a
+// 16 kHz mono WAV named <unix ms>-<kind>-<duration ms>ms.wav and returns
+// its path, so the caller can add the transcript beside it.
+fn dump_clip(dir: &std::path::Path, kind: &str, pcm: &[i16]) -> Option<std::path::PathBuf> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| t.as_millis());
+    let path = dir.join(format!("{now}-{kind}-{}ms.wav", pcm.len() * 1000 / RATE));
+    let written = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&path, wav(pcm)));
+    match written {
+        Ok(()) => Some(path),
+        Err(error) => {
+            tracing::warn!("could not dump audio to {}: {error}", dir.display());
+            None
+        }
+    }
+}
+
+// Zero padding can share a block with a short clip. Keep it in the WAV
+// and count the trailing samples toward the pause without diluting the RMS.
+fn block_level(block: &[i16]) -> (f32, usize) {
+    let Some(last) = block.iter().rposition(|&s| s != 0) else {
+        return (0.0, block.len());
+    };
+    let first = block.iter().take_while(|&&s| s == 0).count();
+    let signal = &block[first..=last];
+    let energy: i64 = signal.iter().map(|&s| i64::from(s).pow(2)).sum();
+    let rms = (energy as f32 / signal.len() as f32).sqrt();
+    (rms, block.len() - last - 1)
+}
+
+struct VoiceGate {
+    floor: f32,
+    pre_roll: VecDeque<i16>,
+    controlled: bool,
+    pending_samples: usize,
+    in_speech: bool,
+    quiet: usize,
+    samples: Vec<i16>,
+    // Local patch: (RMS, length) of each block in `samples`.
+    levels: Vec<(f32, usize)>,
+    // Local patch: evidence of a soft onset, in log units.
+    soft: f32,
+}
+
+impl VoiceGate {
+    fn new() -> Self {
+        Self {
+            floor: MIN_FLOOR,
+            controlled: false,
+            pre_roll: VecDeque::with_capacity(PRE_ROLL),
+            pending_samples: 0,
+            in_speech: false,
+            quiet: 0,
+            samples: Vec::new(),
+            levels: Vec::new(),
+            soft: 0.0,
+        }
+    }
+
+    // Local patch: the background level for the current utterance. File
+    // capture keeps the learned floor. Live capture trusts the utterance's
+    // own quietest stretch once it has 1.5 s of history; before that, that
+    // stretch may only lower the idle floor, never raise it.
+    fn noise(&self) -> f32 {
+        if !self.controlled {
+            return self.floor;
+        }
+        let quietest = self.quietest();
+        if self.samples.len() >= NOISE_SPAN {
+            quietest
+        } else {
+            quietest.min(self.floor)
+        }
+    }
+
+    // Minimum statistics: the quietest 100 ms of the last 1.5 s.
+    fn quietest(&self) -> f32 {
+        let mut span = 0;
+        let start = self
+            .levels
+            .iter()
+            .rposition(|&(_, len)| {
+                span += len;
+                span >= NOISE_SPAN
+            })
+            .unwrap_or(0);
+        let recent = &self.levels[start..];
+        recent
+            .windows(NOISE_SMOOTH.min(recent.len()).max(1))
+            .map(|w| {
+                let (power, len) = w.iter().fold((0.0, 0), |(p, n), &(level, len)| {
+                    (p + level * level * len as f32, n + len)
+                });
+                (power / len.max(1) as f32).sqrt()
+            })
+            .fold(f32::INFINITY, f32::min)
+            .clamp(MIN_FLOOR, MAX_AMBIENT)
+    }
+
+    fn voiced(&self, level: f32, noise: f32) -> bool {
+        level >= voice_threshold(noise)
+    }
+
+    // Whether a block keeps the current turn open (file capture: as before).
+    fn sustains(&self, level: f32, noise: f32) -> bool {
+        if self.controlled {
+            level >= sustain_threshold(noise)
+        } else {
+            self.voiced(level, noise)
+        }
+    }
+
+    // Local patch: whether the clip holds at least `minimum` samples, and
+    // never less than 200 ms, of energy at the voiced level over its own
+    // background, so Whisper is not asked to transcribe a fan, a hum, a
+    // knock or the tail of a forced chunk (it answers those with "Thank
+    // you.", "so" or a phrase from the prompt).
+    fn speechlike(&self, noise: f32, minimum: usize) -> bool {
+        let voiced: usize = self
+            .levels
+            .iter()
+            .filter(|&&(level, _)| self.voiced(level, noise))
+            .map(|&(_, len)| len)
+            .sum();
+        voiced >= minimum.max(SEND_MIN)
+    }
+
+    fn push(&mut self, block: &[i16]) {
+        self.samples.extend_from_slice(block);
+        self.levels.push((block_level(block).0, block.len()));
+    }
+
+    // A clip consisting of just one loud block can also be confirmed by
+    // digital silence or EOF. A lone spike amid mic noise doesn't qualify.
+    fn isolated_burst(&self) -> bool {
+        self.pending_samples != 0 && self.pending_samples == self.pre_roll.len()
+    }
+
+    fn starts(&mut self, block: &[i16], level: f32) -> bool {
+        // Local patch: identical to `3 * floor` up to a floor of ~670. Once
+        // the room is as loud as a voice at the laptop, no energy contrast
+        // can find that voice: keep capturing and let each bounded chunk
+        // prove it holds more than its own background before it is sent.
+        let loud = level >= onset_threshold(self.floor)
+            || (self.controlled && self.floor >= CHUNKED_FLOOR);
+        if (loud && self.pending_samples != 0) || (level == 0.0 && self.isolated_burst()) {
+            self.pending_samples = 0;
+            self.soft = 0.0;
+            return true;
+        }
+        // Local patch: a live voice can also open a turn with a weaker
+        // contrast held longer. Each block more than +2 dB over the floor adds
+        // its excess in log units (at most what a 3x block adds); the turn
+        // opens at the evidence of two 3x blocks: ~80 ms at 2x, ~140 ms at
+        // 1.6x, ~300 ms at 1.4x. A block back near the floor resets it.
+        let excess = (level / self.floor).ln() - NEAR_NOISE.ln();
+        self.soft = if self.controlled && excess > 0.0 {
+            self.soft + excess.min(SOFT_STEP)
+        } else {
+            0.0
+        };
+        if self.soft >= 2.0 * SOFT_STEP - 1e-3 {
+            self.pending_samples = 0;
+            self.soft = 0.0;
+            return true;
+        }
+
+        self.pending_samples = if loud { block.len() } else { 0 };
+        // At startup the onset threshold can be below MAX_FLOOR. Let even
+        // an unconfirmed peak in the ambient range inform the next block.
+        // Local patch: a live block between +3.5 dB and the onset level may
+        // be a voice building up to its first loud syllable. Learning from it
+        // would lift the onset level away from that voice; a room that really
+        // got louder is learned when it opens a turn and the turn's own
+        // background estimate takes over.
+        let ambiguous = self.controlled && level > MAX_FLOOR && level > 1.5 * self.floor;
+        if (!loud && !ambiguous) || level <= MAX_FLOOR {
+            // Adapt upward quickly within the ambient cap so a short warm-up noise
+            // raises the noise floor before speech starts, while decaying slowly.
+            // Local patch: past the cold-start range, rise only slowly (~1 s),
+            // or a floor chasing a swelling voice would outrun its onset.
+            let alpha = match level > self.floor {
+                true if self.floor >= MAX_FLOOR => 0.02,
+                true => 0.40,
+                false => 0.05,
+            };
+            // Local patch: only a non-loud block may lift a live floor past 512.
+            let ceiling = if self.controlled && !loud {
+                MAX_AMBIENT
+            } else {
+                MAX_FLOOR.max(self.floor)
+            };
+            self.floor = (self.floor + alpha * (level - self.floor)).clamp(MIN_FLOOR, ceiling);
+        }
+        if level == 0.0 && !self.controlled {
+            self.pre_roll.clear();
+        } else {
+            let excess = (self.pre_roll.len() + block.len()).saturating_sub(if self.controlled {
+                // Local patch: a soft or distant voice, or one over a loud
+                // room, can confirm its onset a word or two late; keep the
+                // last second so those first words still reach the clip.
+                LIVE_PRE_ROLL
+            } else {
+                PRE_ROLL
+            });
+            self.pre_roll.drain(..excess);
+            self.pre_roll.extend(block);
+        }
+        false
+    }
+}
+
+// Local patch: live segments carry the serial of their utterance, so the
+// recognizer side can ignore what is left of one it has already closed.
+enum Segment {
+    Start,
+    Early(u64, Pcm),
+    Retract(u64),
+    // `true` only when nothing after the last speculative clip rose above
+    // the background, so its transcript may stand in. Likewise the length
+    // of the last rolling snapshot, if nothing after it did.
+    Commit(u64, Pcm, bool, Option<usize>),
+    // The open utterance so far, for transcript-stability endpointing;
+    // `true` if taken at the start of a pause.
+    Rolling(u64, Pcm, bool),
+}
+
+// Local patch: when a live turn is also endpointed by transcript stability.
+// A turn rolls once the room has shown it can hide a pause: the turn ran
+// ROLL_LATE without one, two of its pauses (each long enough for an early
+// upload, which grows with the longest pause so far) were broken, or a turn
+// had to be cut at the hard bound. A
+// rolling turn makes the room "noisy" for ROOM_MEMORY, so the next turn rolls
+// from ROLL_AFTER. A quiet room never meets these and keeps the acoustic
+// path alone.
+#[derive(Default)]
+struct Room {
+    serial: u64,
+    // Samples heard since capture began, and at this turn's onset.
+    clock: usize,
+    opened: usize,
+    noisy_until: usize,
+    rolling: bool,
+    paused_once: bool,
+    breaks: usize,
+    pause_rolled: bool,
+    last_roll: usize,
+    rolls: usize,
+}
+
+impl Room {
+    fn open(&mut self) {
+        *self = Self {
+            serial: self.serial + 1,
+            clock: self.clock,
+            opened: self.clock,
+            noisy_until: self.noisy_until,
+            rolling: self.clock < self.noisy_until,
+            ..Self::default()
+        };
+    }
+
+    fn close(&mut self) {
+        if self.rolling {
+            self.noisy_until = self.clock + ROOM_MEMORY;
+        }
+        self.rolling = false;
+    }
+
+    // A run of sound restarted a pause; `long` if an early upload was due.
+    fn broke(&mut self, long: bool) {
+        self.breaks += usize::from(long);
+    }
+
+    fn observe(&mut self, paused: bool, forced: bool) {
+        self.paused_once |= paused;
+        let late = self.clock - self.opened >= ROLL_LATE && !self.paused_once;
+        if forced || late || self.breaks >= 2 {
+            self.rolling = true;
+            self.noisy_until = self.clock + ROOM_MEMORY;
+        }
+    }
+
+    // Whether this turn is past ROLL_AFTER and rolling.
+    fn rolls(&self) -> bool {
+        self.rolling && self.clock - self.opened >= ROLL_AFTER
+    }
+
+    // Whether a rolling snapshot of a `len`-sample turn is due now: every
+    // ROLL_EVERY while sound goes on, and once at the start of a pause long
+    // enough for an early upload (which a rolling turn sends this way, so
+    // that one request, not two, races the pause).
+    fn due(&mut self, len: usize, paused: bool) -> bool {
+        if !paused {
+            self.pause_rolled = false;
+        }
+        let due = if paused {
+            !self.pause_rolled && len > self.last_roll
+        } else {
+            len >= self.last_roll + ROLL_EVERY
+        };
+        if !self.rolls() || self.rolls >= ROLL_MAX || !due {
+            return false;
+        }
+        self.pause_rolled |= paused;
+        self.last_roll = len;
+        self.rolls += 1;
+        true
+    }
+}
+
+// Local patch: the recognizer side closes an utterance itself, either on a
+// stable rolling transcript (`commit`) or as music-only (`!commit`). Audio
+// from `keep_from` on stays as pre-roll for the next one.
+struct Close {
+    serial: u64,
+    commit: bool,
+    keep_from: usize,
+}
+
+fn segments(
+    ctx: Ctx,
+    mut pcm: Input<Pcm>,
+    policy: Option<super::CapturePolicy>,
+    mut close: Option<tokio::sync::mpsc::UnboundedReceiver<Close>>,
+) -> Output<Segment> {
+    output(ctx, move |events| async move {
+        let mut gate = VoiceGate::new();
+        gate.controlled = policy.is_some();
+        let (early, silence, minimum, check) = policy.map_or((SILENCE, SILENCE, 0, None), |cfg| {
+            (cfg.early, cfg.silence, cfg.minimum, cfg.check)
+        });
+        let mut block = Vec::with_capacity(BLOCK);
+        let mut speculative = false;
+        // Local patch: audio already sent speculatively for this utterance.
+        let mut spent = 0;
+        let mut early_at = 0;
+        let mut held = 0;
+        // Local patch: the longest pause inside the current live turn. A
+        // speculative upload waits until the speaker has paused longer than
+        // that (and at least `early`), so the gaps between their words do
+        // not each start and abort a transcription.
+        let mut longest = 0;
+        let mut voiced = 0;
+        // Local patch: rolling transcription state (live capture only), and
+        // where the last rolling snapshot ended (block index, samples).
+        let mut room = Room::default();
+        let mut rolled: Option<(usize, usize)> = None;
+        let mut frame = Vec::new().into_iter();
+        loop {
+            let mut eof = false;
+            if let Some(rx) = close.as_mut() {
+                while let Ok(done) = rx.try_recv() {
+                    if !gate.in_speech || done.serial != room.serial {
+                        continue;
+                    }
+                    let noise = gate.noise();
+                    let len = gate.samples.len();
+                    let from = if done.commit { done.keep_from.min(len) } else { 0 };
+                    let keep = len.saturating_sub(LIVE_PRE_ROLL).max(from);
+                    gate.pre_roll.clear();
+                    gate.pre_roll.extend(&gate.samples[keep..]);
+                    gate.floor = noise;
+                    gate.samples.clear();
+                    gate.levels.clear();
+                    gate.in_speech = false;
+                    gate.quiet = 0;
+                    speculative = false;
+                    spent = 0;
+                    held = 0;
+                    longest = 0;
+                    rolled = None;
+                    room.close();
+                }
+            }
+            let early_due = if gate.controlled {
+                early.max(longest + EARLY_MARGIN)
+            } else {
+                early
+            };
+            while block.len() < BLOCK {
+                if let Some(sample) = frame.next() {
+                    block.push(sample);
+                    if gate.in_speech
+                        && [early_due, silence].contains(&(gate.quiet + block.len()))
+                        && !gate.sustains(block_level(&block).0, gate.noise())
+                    {
+                        break;
+                    }
+                } else if let Some(next) = pcm.next().await {
+                    tokio::task::consume_budget().await;
+                    frame = next.into_iter();
+                } else {
+                    eof = true;
+                    break;
+                }
+            }
+            let (level, padding) = block_level(&block);
+            room.clock += block.len();
+            if !gate.in_speech {
+                let pending = gate.pending_samples;
+                if !gate.starts(&block, level) {
+                    gate.quiet = padding;
+                    block.clear();
+                    if !eof {
+                        continue;
+                    }
+                    if !gate.isolated_burst() || minimum > 0 {
+                        break;
+                    }
+                }
+                voiced = pending;
+                room.open();
+                let pre_roll: Vec<i16> = gate.pre_roll.drain(..).collect();
+                for chunk in pre_roll.chunks(BLOCK) {
+                    gate.push(chunk);
+                }
+                if voiced >= minimum {
+                    events.emit(Segment::Start).await?;
+                }
+            }
+            let noise = gate.noise();
+            gate.push(&block);
+            let sustained = gate.sustains(level, noise);
+            held = if sustained { held + block.len() } else { 0 };
+            if sustained && gate.voiced(level, noise) {
+                let previous = voiced;
+                voiced += block.len() - padding;
+                if previous < minimum && voiced >= minimum {
+                    events.emit(Segment::Start).await?;
+                }
+            }
+            // Local patch: a knock or a click (under 60 ms) inside a live
+            // pause does not restart it; a syllable lasts longer than that.
+            if !sustained || (gate.controlled && held < HOLD) {
+                gate.quiet += block.len();
+            } else {
+                // The resumed run's first blocks were counted as pause.
+                let gap = gate.quiet.saturating_sub(held.saturating_sub(block.len()));
+                if voiced >= minimum {
+                    longest = longest.max(gap);
+                }
+                room.broke(gap >= early_due);
+                gate.quiet = padding;
+                if speculative {
+                    events.emit(Segment::Retract(room.serial)).await?;
+                    speculative = false;
+                }
+            }
+            block.clear();
+            let full = gate.samples.len() >= MAX_SAMPLES;
+            // Local patch: blocks of a run that is still under HOLD were
+            // counted toward the pause; a run in progress (perhaps the next
+            // word) neither completes a pause nor starts an upload.
+            let paused = gate.quiet.saturating_sub(held);
+            let pause = paused >= silence && check.is_none_or(|test| test(&gate.samples));
+            // Local patch: a live utterance with no pause in HARD_BOUND is
+            // committed rather than dropped, so a loud room degrades to
+            // chunked transcription instead of going deaf. A file still
+            // rolls over at the WAV limit, and EOF still authorizes nothing.
+            let forced = gate.controlled && !pause && gate.samples.len() >= HARD_BOUND;
+            gate.in_speech = !pause && !forced;
+            room.observe(paused >= early_due, forced);
+            if eof || full || pause || forced {
+                let noise = gate.noise();
+                if gate.controlled && (pause || forced) {
+                    let keep = gate.quiet.min(RATE / 10).min(gate.samples.len());
+                    gate.pre_roll
+                        .extend(&gate.samples[gate.samples.len() - keep..]);
+                    // Local patch: the background this utterance settled on
+                    // becomes the idle floor, so the same steady noise does
+                    // not reopen a turn the moment this one closes.
+                    gate.floor = noise;
+                }
+                if (!gate.controlled || pause || forced)
+                    && gate.samples.len() > gate.quiet
+                    && voiced >= minimum
+                    && (!gate.controlled || gate.speechlike(noise, minimum))
+                {
+                    // Local patch: the speculative transcript stands in only
+                    // if nothing after its clip reached the level that holds
+                    // a turn open (a click too short to restart the pause
+                    // still counts): otherwise transcribe the whole clip.
+                    let quiet_since = |at: usize| {
+                        gate.levels[at..]
+                            .iter()
+                            .all(|&(level, _)| !gate.sustains(level, noise))
+                    };
+                    let reuse = speculative && quiet_since(early_at);
+                    let rolled = rolled.filter(|&(at, _)| quiet_since(at)).map(|(_, len)| len);
+                    events
+                        .emit(Segment::Commit(
+                            room.serial,
+                            std::mem::take(&mut gate.samples),
+                            reuse,
+                            rolled,
+                        ))
+                        .await?;
+                } else if speculative {
+                    events.emit(Segment::Retract(room.serial)).await?;
+                }
+                gate.samples.clear();
+                gate.levels.clear();
+                speculative = false;
+                spent = 0;
+                held = 0;
+                longest = 0;
+                rolled = None;
+                room.close();
+            } else if !speculative
+                && !(close.is_some() && room.rolls())
+                && paused >= early_due
+                && voiced >= minimum
+                && gate.samples.len() > gate.quiet
+                // Local patch: each abandoned speculative upload costs the
+                // recognizer the whole clip; cap that cost per utterance.
+                && (!gate.controlled
+                    || (spent + gate.samples.len() <= SPECULATIVE_BUDGET
+                        && gate.speechlike(gate.noise(), minimum)))
+            {
+                speculative = true;
+                early_at = gate.levels.len();
+                spent += gate.samples.len();
+                events
+                    .emit(Segment::Early(room.serial, gate.samples.clone()))
+                    .await?;
+            }
+            let pausing = paused >= early_due;
+            if gate.in_speech
+                && close.is_some()
+                && !speculative
+                && room.due(gate.samples.len(), pausing)
+            {
+                rolled = Some((gate.levels.len(), gate.samples.len()));
+                events
+                    .emit(Segment::Rolling(room.serial, gate.samples.clone(), pausing))
+                    .await?;
+            }
+            if eof {
+                break;
+            }
+        }
+        Ok(())
+    })
+}
+
+// Keep the microphone draining even while a committed upload or a Decider
+// is pending. Bound the queue by utterance events, not by tiny PCM packets.
+fn continuous(mut segments: Output<Segment>) -> Output<Segment> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = tx.closed() => break,
+                next = segments.next() => {
+                    let Some(event) = next else { break };
+                    if tx.send(event).await.is_err() { break; }
+                }
+            }
+        }
+    });
+    futures::stream::poll_fn(move |cx| rx.poll_recv(cx)).boxed()
+}
+
+impl Speech for Transcriber {
+    fn open(&self, ctx: Ctx, pcm: Input<Pcm>) -> Output<SpeechEvent> {
+        let mut policy = super::POLICY.try_with(|slot| slot.take()).ok().flatten();
+        let pcm = match policy.as_mut().and_then(|p| p.local_only.take()) {
+            Some(local) if self.local => local,
+            Some(_) => {
+                return futures::stream::once(async {
+                    Err(ModelError::Config(
+                        "Wake words require local transcription".into(),
+                    ))
+                })
+                .boxed();
+            }
+            None => pcm,
+        };
+        let controlled = policy.is_some();
+        let (closer, closes) = tokio::sync::mpsc::unbounded_channel();
+        let chunks = segments(ctx.clone(), pcm, policy, controlled.then_some(closes));
+        let mut chunks = if controlled {
+            continuous(chunks)
+        } else {
+            chunks
+        };
+        let client = self.clone();
+        output(ctx.clone(), move |events| async move {
+            let request = |samples: Pcm, kind: &'static str| {
+                let client = client.clone();
+                let request_ctx = ctx.clone();
+                output(ctx.clone(), move |events| async move {
+                    client.transcribe(&request_ctx, &samples, &events, kind).await
+                })
+            };
+            // Each speculative stream owns one revision. Dropping it cancels
+            // the HTTP request and discards its buffered deltas together.
+            let mut active: Option<Output<SpeechEvent>> = None;
+            let mut text: Option<String> = None;
+            // Local patch: transcript-stability endpointing. At most one
+            // recognizer request is in flight: a rolling pass, or an early
+            // or committed clip (which cancel a rolling pass). A snapshot
+            // that arrives while a pass runs waits; a newer one replaces it.
+            let mut roll: Option<(u64, usize, Output<SpeechEvent>)> = None;
+            let mut waiting: Option<(u64, Pcm, bool)> = None;
+            // Whether the pass out now was taken at a pause.
+            let mut roll_paused = false;
+            let mut judge = Rolling::default();
+            // The last rolling answer: serial, snapshot length, text.
+            let mut answered: Option<(u64, usize, String)> = None;
+            let mut memory = Heard::default();
+            let mut closed = 0;
+            loop {
+                if roll.is_none() && active.is_none()
+                    && let Some((serial, samples, pausing)) = waiting.take()
+                    && serial > closed
+                {
+                    roll_paused = pausing;
+                    roll = Some((serial, samples.len(), request(samples, "rolling")));
+                }
+                tokio::select! {
+                    biased;
+                    chunk = chunks.next() => match chunk.transpose()? {
+                        None => return Ok(()),
+                        Some(Segment::Start) => events.emit(SpeechEvent::SpeechStarted).await?,
+                        Some(Segment::Early(serial, _) | Segment::Retract(serial) | Segment::Commit(serial, ..) | Segment::Rolling(serial, ..)) if serial <= closed => {}
+                        Some(Segment::Rolling(serial, samples, pausing)) => {
+                            if active.is_none() {
+                                // The snapshot at a pause holds everything
+                                // said; it replaces a pass taken mid-speech
+                                // (not one taken at an earlier pause, or a
+                                // room whose pauses keep breaking would never
+                                // let a pass finish).
+                                if pausing && !roll_paused {
+                                    roll = None;
+                                }
+                                waiting = Some((serial, samples, pausing));
+                            }
+                        }
+                        Some(Segment::Early(_, samples)) => {
+                            roll = None;
+                            waiting = None;
+                            active = Some(request(samples, "early"));
+                        }
+                        Some(Segment::Retract(_)) => {
+                            active = None;
+                            text = None;
+                            events.emit(SpeechEvent::Partial(String::new())).await?;
+                        }
+                        Some(Segment::Commit(serial, samples, reuse, rolled)) => {
+                            // Local patch: a rolling pass over everything the
+                            // turn said stands in like an early one; one still
+                            // running is awaited rather than sent again.
+                            let mut pass = None;
+                            if !reuse && let Some(len) = rolled {
+                                if let Some((_, _, done)) = answered.take().filter(|a| a.0 == serial && a.1 == len) {
+                                    text = Some(done);
+                                    active = None;
+                                } else if roll.as_ref().is_some_and(|r| r.0 == serial && r.1 == len) {
+                                    pass = roll.take().map(|r| r.2);
+                                }
+                            }
+                            let rolled_in = text.is_some() || pass.is_some();
+                            roll = None;
+                            waiting = None;
+                            // A rolling turn whose passes (two or more) never
+                            // showed growing words was heard as background;
+                            // its texts are too, and its final must agree
+                            // with its last pass.
+                            let last = (judge.serial == serial && !judge.evidence && judge.passes.len() >= 2)
+                                .then(|| judge.passes.last().map(|p| p.words.clone()))
+                                .flatten();
+                            if last.is_some() {
+                                memory.learn(judge.passes.iter().map(|p| &p.words));
+                            }
+                            let heard = |done: &str, memory: &mut Heard| {
+                                admit(done, last.as_deref(), controlled, memory)
+                            };
+                            judge = Rolling::default();
+                            // Local patch: a transcript of a prefix never
+                            // stands in for a clip that grew past it.
+                            if !reuse && !rolled_in {
+                                active = None;
+                                text = None;
+                            }
+                            if reuse && let Some(dir) = client.dump.as_deref() {
+                                // The speculative clip's file and sidecar
+                                // hold what was transcribed for this one.
+                                dump_clip(dir, "commit-reused", &samples);
+                            }
+                            if let Some(done) = text.take() {
+                                if !heard(&done, &mut memory) {
+                                    events.emit(SpeechEvent::Partial(String::new())).await?;
+                                } else {
+                                    events.emit(SpeechEvent::Final(done)).await?;
+                                    events.emit(SpeechEvent::SpeechEnded).await?;
+                                }
+                            } else {
+                                let mut committed = pass
+                                    .or_else(|| active.take())
+                                    .unwrap_or_else(|| request(samples, "commit"));
+                                let mut dropped = false;
+                                while let Some(event) = committed.next().await {
+                                    match event? {
+                                        SpeechEvent::Final(done) if !heard(&done, &mut memory) => {
+                                            dropped = true;
+                                            events.emit(SpeechEvent::Partial(String::new())).await?;
+                                        }
+                                        SpeechEvent::SpeechEnded if dropped => {}
+                                        event => events.emit(event).await?,
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    result = async { active.as_mut().unwrap().next().await }, if active.is_some() => match result {
+                        Some(Ok(SpeechEvent::Final(done))) => {
+                            active = None;
+                            if !(controlled && memory.knows(&done)) {
+                                events.emit(SpeechEvent::Partial(done.clone())).await?;
+                            }
+                            text = Some(done);
+                        }
+                        Some(Ok(partial)) => events.emit(partial).await?,
+                        // Retry a failed speculative upload only at commit.
+                        Some(Err(_)) | None => active = None,
+                    },
+                    result = async { roll.as_mut().unwrap().2.next().await }, if roll.is_some() => {
+                        let done = match result {
+                            Some(Ok(SpeechEvent::Final(done))) => done,
+                            // Streamed deltas of a rolling pass are not shown.
+                            Some(Ok(_)) => continue,
+                            Some(Err(_)) | None => {
+                                roll = None;
+                                continue;
+                            }
+                        };
+                        let (serial, len, _) = roll.take().unwrap();
+                        answered = Some((serial, len, done.clone()));
+                        if judge.serial != serial {
+                            judge = Rolling { serial, ..Rolling::default() };
+                        }
+                        let known = memory.knows(&done);
+                        match judge.pass(len, words(&done), known) {
+                            Verdict::Stable => {
+                                closed = serial;
+                                waiting = None;
+                                active = None;
+                                text = None;
+                                let _ = closer.send(Close { serial, commit: true, keep_from: len });
+                                judge = Rolling::default();
+                                events.emit(SpeechEvent::Final(done)).await?;
+                                events.emit(SpeechEvent::SpeechEnded).await?;
+                            }
+                            Verdict::Reset => {
+                                closed = serial;
+                                waiting = None;
+                                let _ = closer.send(Close { serial, commit: false, keep_from: 0 });
+                                memory.learn(judge.passes.iter().map(|p| &p.words));
+                                if judge.shown {
+                                    events.emit(SpeechEvent::Partial(String::new())).await?;
+                                }
+                                judge = Rolling::default();
+                            }
+                            Verdict::Show => {
+                                judge.shown = true;
+                                events.emit(SpeechEvent::Partial(done)).await?;
+                            }
+                            Verdict::Quiet => {}
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
+// Local patch: whether a live final is passed on. Not if it holds no words
+// (only sound tags such as "*sad music*"), if it repeats words recently heard
+// as background, or, for a turn whose rolling passes never grew, if it does
+// not begin as the last pass did: Whisper's guesses on music change from one
+// clip to the next, while words that were spoken stay.
+fn admit(done: &str, last: Option<&[String]>, controlled: bool, memory: &mut Heard) -> bool {
+    if !controlled {
+        return true;
+    }
+    let spoken = words(done);
+    let admitted = !spoken.is_empty()
+        && !memory.knows(done)
+        && last.is_none_or(|last| last.first().is_some_and(|w| spoken[0] == *w));
+    if !admitted {
+        memory.learn(std::iter::once(&spoken));
+    }
+    admitted
+}
+
+// Local patch: the words of a transcript, for comparing rolling passes:
+// lower case, punctuation dropped, and Whisper's sound tags ("[Music]",
+// "(upbeat music)", "*music*", "♪") removed, since they are not words.
+fn words(text: &str) -> Vec<String> {
+    let mut plain = String::new();
+    let mut depth = 0usize;
+    let mut starred = false;
+    for c in text.chars() {
+        match c {
+            '[' | '(' => depth += 1,
+            ']' | ')' => depth = depth.saturating_sub(1),
+            '*' => starred = !starred,
+            _ if depth > 0 || starred => {}
+            c if c.is_alphanumeric() || c == '\'' => plain.extend(c.to_lowercase()),
+            _ => plain.push(' '),
+        }
+    }
+    plain
+        .split_whitespace()
+        .map(|w| w.trim_matches('\'').to_owned())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+struct Pass {
+    len: usize,
+    words: Vec<String>,
+}
+
+enum Verdict {
+    // The text stopped gaining words: commit it now.
+    Stable,
+    // Background only for long enough: drop the turn and start afresh.
+    Reset,
+    // Words worth showing while the turn is open.
+    Show,
+    Quiet,
+}
+
+// Local patch: judges the rolling passes of one open turn.
+//
+// Speech shows up as text that grows as it is spoken: a later pass extends
+// an earlier one (more words, same first word). Whisper's guesses on music
+// ("Thank you.", "Okay.", "so") do not grow; they come and go unrelated to
+// each other. So a turn commits on two passes ROLL_APART or more apart
+// whose words agree (the last word may be rewritten) once it has grown, and
+// is dropped after ROLL_IDLE passes in a row that neither grew nor agreed
+// with the one before, if it never grew at all.
+#[derive(Default)]
+struct Rolling {
+    serial: u64,
+    passes: Vec<Pass>,
+    evidence: bool,
+    idle: usize,
+    shown: bool,
+}
+
+impl Rolling {
+    fn pass(&mut self, len: usize, words: Vec<String>, known: bool) -> Verdict {
+        let silent = words.is_empty() || known;
+        let extends = |p: &Pass| {
+            !p.words.is_empty() && p.words.len() < words.len() && p.words[0] == words[0]
+        };
+        if !silent && self.passes.iter().any(extends) {
+            self.evidence = true;
+        }
+        let previous = self.passes.last();
+        // The same number of words, and past the first word one of them may
+        // be heard differently ("Tai" for "Ty", "2+" for "2+2").
+        let agrees = previous.is_some_and(|p| {
+            let differ = p.words.iter().zip(&words).filter(|(a, b)| a != b).count();
+            !silent && p.words.len() == words.len() && differ <= usize::from(words.len() > 1)
+        });
+        let apart = previous.is_some_and(|p| len >= p.len + ROLL_APART);
+        let grew = previous.is_some_and(extends);
+        // Unrelated words count toward giving up only if this window already
+        // produced them: music draws on a few guesses again and again, while
+        // the first pass of a voice is new (and words after silence fresh).
+        let unrelated = previous.is_some_and(|p| !p.words.is_empty()) && !(agrees || grew);
+        let repeated = self.passes.iter().any(|p| p.words == words);
+        if silent || (unrelated && repeated) {
+            self.idle += 1;
+        } else if !unrelated {
+            self.idle = 0;
+        }
+        self.passes.push(Pass { len, words });
+        if self.evidence && agrees && apart {
+            Verdict::Stable
+        } else if !self.evidence && self.idle >= ROLL_IDLE {
+            Verdict::Reset
+        } else if silent {
+            Verdict::Quiet
+        } else {
+            Verdict::Show
+        }
+    }
+}
+
+// Local patch: word sequences recently heard as background (rolling passes
+// of a turn that never grew). A final with the same words is Whisper
+// answering music the same way again, and is not passed on.
+#[derive(Default)]
+struct Heard(VecDeque<(Vec<String>, std::time::Instant)>);
+
+impl Heard {
+    fn learn<'a>(&mut self, texts: impl Iterator<Item = &'a Vec<String>>) {
+        let now = std::time::Instant::now();
+        for words in texts.filter(|w| !w.is_empty()) {
+            self.0.retain(|(seen, _)| seen != words);
+            self.0.push_back((words.clone(), now));
+        }
+        while self.0.len() > HEARD_CAP {
+            self.0.pop_front();
+        }
+    }
+
+    fn knows(&mut self, text: &str) -> bool {
+        self.0.retain(|(_, at)| at.elapsed() < HEARD_TTL);
+        let words = words(text);
+        !words.is_empty() && self.0.iter().any(|(seen, _)| *seen == words)
+    }
+}
+
+// The frozen reqwest feature set omits multipart. Each upload has a fresh
+// boundary, a model field, an optional stream field, and a little-endian PCM WAV.
+fn multipart(boundary: &str, model: &str, pcm: &[i16], stream: bool) -> Vec<u8> {
+    let field =
+        |name: &str| format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"");
+    let mut bytes = format!("{}\r\n\r\n{model}\r\n", field("model")).into_bytes();
+    if stream {
+        bytes.extend(format!("{}\r\n\r\ntrue\r\n", field("stream")).bytes());
+    }
+    // Local patch: English only (auto-detect heard English as Malay). No
+    // prompt: whisper echoes its prompt on noise ("Send it." 47 times, then
+    // "Dive." once the prompt was shortened), which invents commands.
+    if model.contains("whisper") {
+        bytes.extend(format!("{}\r\n\r\nen\r\n", field("language")).bytes());
+    }
+    bytes.extend(
+        format!(
+            "{}; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
+            field("file")
+        )
+        .bytes(),
+    );
+
+    bytes.extend(wav(pcm));
+    bytes.extend(format!("\r\n--{boundary}--\r\n").bytes());
+    bytes
+}
+
+fn wav(pcm: &[i16]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(44 + pcm.len() * 2);
+    let size = (pcm.len() * 2) as u32;
+    bytes.extend(b"RIFF");
+    bytes.extend((36 + size).to_le_bytes());
+    bytes.extend(b"WAVEfmt ");
+    bytes.extend(16_u32.to_le_bytes());
+    bytes.extend(1_u16.to_le_bytes()); // PCM
+    bytes.extend(1_u16.to_le_bytes()); // mono
+    bytes.extend((RATE as u32).to_le_bytes());
+    bytes.extend((RATE as u32 * 2).to_le_bytes());
+    bytes.extend(2_u16.to_le_bytes());
+    bytes.extend(16_u16.to_le_bytes());
+    bytes.extend(b"data");
+    bytes.extend(size.to_le_bytes());
+    bytes.extend(pcm.iter().flat_map(|s| s.to_le_bytes()));
+    bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stream_rejected;
+
+    #[test]
+    fn retry_only_recognized_http_statuses_with_or_without_details() {
+        for status in ["HTTP 400", "HTTP 422", "HTTP 501"] {
+            assert!(stream_rejected(status));
+            assert!(stream_rejected(&format!("{status} (unsupported stream)")));
+        }
+        for other in [
+            "HTTP 4000",
+            "HTTP 401",
+            "HTTP 503 (HTTP 422)",
+            "HTTP request failed",
+        ] {
+            assert!(!stream_rejected(other));
+        }
+    }
+
+    // Local patch: segments Whisper itself marks as silent are dropped; the
+    // rest of the reply, and replies without segments, pass unchanged.
+    #[test]
+    fn whisper_silent_segments_are_dropped_from_the_final_text() {
+        use super::spoken_text;
+        let plain = serde_json::json!({"text": " Open Safari.\n"});
+        assert_eq!(spoken_text(&plain).as_deref(), Some(" Open Safari.\n"));
+        let segment = |text: &str, no_speech: f64, logprob: f64| {
+            serde_json::json!({"text": text, "no_speech_prob": no_speech, "avg_logprob": logprob})
+        };
+        let kept = serde_json::json!({"text": " Thank you.", "segments": [
+            segment(" Thank you.", 0.0, -0.9),
+        ]});
+        assert_eq!(spoken_text(&kept).as_deref(), Some(" Thank you."));
+        let mixed = serde_json::json!({"text": " Open Safari. Bye.", "segments": [
+            segment(" Open Safari.", 0.01, -0.1),
+            segment(" Bye.", 0.9, -1.4),
+        ]});
+        assert_eq!(spoken_text(&mixed).as_deref(), Some(" Open Safari."));
+        let silent = serde_json::json!({"text": " Bye.", "segments": [segment(" Bye.", 0.7, -1.2)]});
+        assert_eq!(spoken_text(&silent).as_deref(), Some(""));
+        assert_eq!(spoken_text(&serde_json::json!({"segments": []})), None);
+    }
+
+    #[test]
+    fn dumped_clips_are_16_khz_mono_wavs_named_by_kind_and_length() {
+        let dir = std::env::temp_dir().join(format!("dive-dump-{}", std::process::id()));
+        let pcm: Vec<i16> = (0..8_000).map(|i| (i % 300) as i16).collect();
+        let path = super::dump_clip(&dir, "early", &pcm).unwrap();
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(name.ends_with("-early-500ms.wav"), "{name}");
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[..4], b"RIFF");
+        assert_eq!(u16::from_le_bytes([bytes[22], bytes[23]]), 1);
+        assert_eq!(u32::from_le_bytes(bytes[24..28].try_into().unwrap()), 16_000);
+        let samples: Vec<i16> = bytes[44..]
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        assert_eq!(samples, pcm);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Local patch: transcript-stability endpointing, judged pass by pass.
+    #[test]
+    fn rolling_words_ignore_case_punctuation_and_sound_tags() {
+        use super::words;
+        assert_eq!(words(" Hey Ty, what's 2+2?\n"), ["hey", "ty", "what's", "2", "2"]);
+        for tag in [" *sad music*\n", "[Music]", " (upbeat music) ", "\u{266a}", " . "] {
+            assert!(words(tag).is_empty(), "{tag:?}");
+        }
+        assert_eq!(words("[Music] Open Safari. *beep*"), ["open", "safari"]);
+    }
+
+    #[test]
+    fn rolling_commits_text_that_grew_then_stopped_and_drops_unrelated_guesses() {
+        use super::{RATE, Rolling, Verdict, words};
+        let second = RATE * 4 / 5;
+        let judge = |texts: &[&str]| {
+            let mut rolling = Rolling::default();
+            texts
+                .iter()
+                .enumerate()
+                .map(|(i, text)| match rolling.pass((i + 2) * second, words(text), false) {
+                    Verdict::Stable => "stable",
+                    Verdict::Reset => "reset",
+                    Verdict::Show => "show",
+                    Verdict::Quiet => "quiet",
+                })
+                .collect::<Vec<_>>()
+        };
+        // Grows, then holds; the last word may be rewritten.
+        assert_eq!(
+            judge(&["Hey,", "Hey Dive, open Safar", "Hey Dive, open Safari."]),
+            ["show", "show", "stable"]
+        );
+        // Still growing: never stable.
+        assert_eq!(
+            judge(&["Hey", "Hey Dive", "Hey Dive open", "Hey Dive open Safari and"]),
+            ["show", "show", "show", "show"]
+        );
+        // Music: the same guess twice never grew, so it is not committed;
+        // guesses that keep coming back, or tags, end the window.
+        assert_eq!(
+            judge(&["Thank you.", "Thank you.", "Okay.", "Thank you.", "so", "Okay.", "Thank you."]),
+            ["show", "show", "show", "show", "show", "show", "reset"]
+        );
+        // A new phrase after music guesses is not held against the window.
+        assert_eq!(
+            judge(&["Okay.", "So", "Okay.", "Hey, darling.", "Hey Ty, what's 2", "Hey Ty, what's 2"]),
+            ["show", "show", "show", "show", "show", "stable"]
+        );
+        assert_eq!(judge(&["*music*", "", "[Music]"]), ["quiet", "quiet", "reset"]);
+        // A name heard two ways is still the same sentence.
+        assert_eq!(
+            judge(&["Hey", "Hey Tai, what's 2+2?", "Hey Ty, what's 2+2?"]),
+            ["show", "show", "stable"]
+        );
+        // Words after silent passes are fresh, and then grow.
+        assert_eq!(
+            judge(&["", "", "Hey", "Hey Dai, what", "Hey Dai, what day?", "Hey Dai what day"]),
+            ["quiet", "quiet", "show", "show", "show", "stable"]
+        );
+    }
+
+    // Local patch: the live (controlled) detector on synthetic 16 kHz PCM.
+    mod live_vad {
+        use std::{ops::Range, time::Duration};
+
+        use futures::{StreamExt, TryStreamExt, stream};
+
+        use super::super::{BLOCK, HARD_BOUND, PRE_ROLL, RATE, Segment, segments};
+        use crate::models::{Ctx, speech::CapturePolicy};
+
+        const SECOND: usize = RATE;
+
+        struct Rng(u64);
+
+        impl Rng {
+            fn unit(&mut self) -> f32 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 >> 40) as f32 / (1u64 << 24) as f32
+            }
+
+            // Irwin-Hall: zero mean, unit variance.
+            fn gauss(&mut self) -> f32 {
+                ((0..4).map(|_| self.unit()).sum::<f32>() - 2.0) * 3f32.sqrt()
+            }
+        }
+
+        fn white(rng: &mut Rng, rms: f32, len: usize) -> Vec<f32> {
+            (0..len).map(|_| rms * rng.gauss()).collect()
+        }
+
+        // Noise whose loudness wanders between `low` and `high` RMS, 4% per block.
+        fn wandering(rng: &mut Rng, low: f32, high: f32, len: usize) -> Vec<f32> {
+            let mut amplitude = (low * high).sqrt();
+            (0..len)
+                .map(|i| {
+                    if i % BLOCK == 0 {
+                        amplitude *= (0.04 * rng.gauss()).exp();
+                        if amplitude > high {
+                            amplitude = high * high / amplitude;
+                        } else if amplitude < low {
+                            amplitude = low * low / amplitude;
+                        }
+                    }
+                    amplitude * rng.gauss()
+                })
+                .collect()
+        }
+
+        // Voiced harmonics plus breath, three syllables a second, with the
+        // envelope dipping to 40%: block RMS ~2,500-6,000, overall ~4,500.
+        fn speech(rng: &mut Rng, len: usize) -> Vec<f32> {
+            let raw: Vec<f32> = (0..len)
+                .map(|i| {
+                    let t = i as f32 / RATE as f32;
+                    let tau = std::f32::consts::TAU;
+                    let voice = (tau * 150.0 * t).sin()
+                        + 0.5 * (tau * 300.0 * t).sin()
+                        + 0.3 * (tau * 450.0 * t).sin();
+                    let envelope = 0.4 + 0.6 * (std::f32::consts::PI * 3.0 * t).sin().powi(2);
+                    envelope * (voice + 0.3 * rng.gauss())
+                })
+                .collect();
+            let rms = (raw.iter().map(|s| s * s).sum::<f32>() / len as f32).sqrt();
+            raw.iter().map(|s| s * 4_500.0 / rms).collect()
+        }
+
+        // Words of 200-450 ms whose loudness varies by 6 dB (peak block RMS
+        // `peak` down to half of it), 100-250 ms gaps between them; the last
+        // word trails off. Returns the signal, `len` samples long.
+        fn sentence(rng: &mut Rng, peak: f32, len: usize) -> Vec<f32> {
+            let tau = std::f32::consts::TAU;
+            let mut out = vec![0.0; len];
+            let mut at = 0;
+            while at < len {
+                let word = ((0.20 + 0.25 * rng.unit()) * SECOND as f32) as usize;
+                let loud = peak * (0.5 + 0.5 * rng.unit());
+                let pitch = 120.0 + 60.0 * rng.unit();
+                for i in 0..word.min(len - at) {
+                    let t = i as f32 / RATE as f32;
+                    let shape = (std::f32::consts::PI * i as f32 / word as f32).sin();
+                    let trail = if at + word >= len { 1.0 - i as f32 / word as f32 } else { 1.0 };
+                    let voice = (tau * pitch * t).sin() + 0.5 * (tau * 2.0 * pitch * t).sin();
+                    out[at + i] = loud * 1.2 * shape * trail * (voice + 0.3 * rng.gauss());
+                }
+                at += word + ((0.10 + 0.15 * rng.unit()) * SECOND as f32) as usize;
+            }
+            out
+        }
+
+        // A quiet room that drifts slowly between `low` and `high` RMS, with
+        // a knock or click (10-40 ms, up to 3x louder) every 2 s or so.
+        fn room(rng: &mut Rng, low: f32, high: f32, len: usize) -> Vec<f32> {
+            let mut amplitude = (low * high).sqrt();
+            let mut room: Vec<f32> = (0..len)
+                .map(|i| {
+                    if i % BLOCK == 0 {
+                        amplitude = (amplitude * (0.01 * rng.gauss()).exp()).clamp(low, high);
+                    }
+                    amplitude * rng.gauss()
+                })
+                .collect();
+            for _ in 0..len / (2 * SECOND) {
+                let at = (rng.unit() * (len - SECOND) as f32) as usize;
+                let span = (0.01 + 0.03 * rng.unit()) * SECOND as f32;
+                let amplitude = high * (1.0 + 2.0 * rng.unit());
+                for sample in &mut room[at..at + span as usize] {
+                    *sample += amplitude * rng.gauss();
+                }
+            }
+            room
+        }
+
+        fn mix(layers: &[&[f32]]) -> Vec<i16> {
+            let len = layers.iter().map(|l| l.len()).max().unwrap_or(0);
+            (0..len)
+                .map(|i| {
+                    let sum: f32 = layers.iter().filter_map(|l| l.get(i)).sum();
+                    sum.round().clamp(-32_768.0, 32_767.0) as i16
+                })
+                .collect()
+        }
+
+        fn place(at: usize, clip: &[f32], len: usize) -> Vec<f32> {
+            let mut out = vec![0.0; len];
+            out[at..at + clip.len()].copy_from_slice(clip);
+            out
+        }
+
+        #[derive(Debug)]
+        enum Seen {
+            Start,
+            Early(Range<usize>),
+            Retract,
+            Commit(Range<usize>, bool),
+        }
+
+        // Every clip is a contiguous run of the input; find where.
+        fn locate(input: &[i16], clip: &[i16], from: usize) -> Range<usize> {
+            let probe = &clip[..clip.len().min(64)];
+            let start = (from.saturating_sub(SECOND)..input.len())
+                .find(|&i| input[i..].starts_with(probe))
+                .expect("clip is not a run of the input");
+            assert_eq!(&input[start..start + clip.len()], clip);
+            start..start + clip.len()
+        }
+
+        async fn run(input: &[i16], silence_ms: usize, early_ms: usize) -> Vec<Seen> {
+            let ctx = Ctx {
+                budget: None,
+                execution_mode: Default::default(),
+                command_origin: None,
+                memory: Default::default(),
+                session_id: "mic".into(),
+                generation_id: 1,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(3_600),
+                cancellation_token: Default::default(),
+            };
+            let policy = CapturePolicy {
+                early: early_ms * 16,
+                silence: silence_ms * 16,
+                minimum: 100 * 16,
+                check: None,
+                local_only: None,
+            };
+            let frames: Vec<Vec<i16>> = input.chunks(BLOCK).map(<[_]>::to_vec).collect();
+            let events = tokio::time::timeout(
+                Duration::from_secs(60),
+                segments(ctx, stream::iter(frames).boxed(), Some(policy), None)
+                    .try_collect::<Vec<_>>(),
+            )
+            .await
+            .expect("segmentation stalled")
+            .unwrap();
+            let mut last = 0;
+            events
+                .into_iter()
+                .map(|event| match event {
+                    Segment::Start | Segment::Rolling(..) => Seen::Start,
+                    Segment::Retract(_) => Seen::Retract,
+                    Segment::Early(_, clip) => Seen::Early(locate(input, &clip, last)),
+                    Segment::Commit(_, clip, reuse, _) => {
+                        let at = locate(input, &clip, last);
+                        last = at.end;
+                        Seen::Commit(at, reuse)
+                    }
+                })
+                .collect()
+        }
+
+        fn commits(events: &[Seen]) -> Vec<Range<usize>> {
+            events
+                .iter()
+                .filter_map(|e| match e {
+                    Seen::Commit(r, _) => Some(r.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn assert_bounded(events: &[Seen]) {
+            for event in events {
+                if let Seen::Commit(r, _) | Seen::Early(r) = event {
+                    assert!(r.len() <= HARD_BOUND + PRE_ROLL + 2 * BLOCK, "{r:?} unbounded");
+                }
+            }
+        }
+
+        // One utterance: committed whole, ending at most 1.2 s after the speech.
+        fn assert_one_turn(events: &[Seen], voice: Range<usize>, silence_ms: usize) {
+            let turns = commits(events);
+            assert_eq!(turns.len(), 1, "{events:?}");
+            let turn = &turns[0];
+            assert!(turn.start <= voice.start && turn.end >= voice.end, "{turn:?} clips {voice:?}");
+            let tail = turn.end - voice.end;
+            assert!(tail <= silence_ms * 16 + 2 * BLOCK, "tail {tail}");
+            assert!(tail <= SECOND * 6 / 5, "tail {tail}");
+        }
+
+        const TOTAL: usize = 9 * SECOND;
+        const VOICE: Range<usize> = 4 * SECOND..4 * SECOND + 3 * SECOND / 2;
+
+        #[tokio::test]
+        async fn speech_in_a_quiet_room_commits_once_soon_after_it_ends() {
+            let mut rng = Rng(0x5eed_0001);
+            let room = white(&mut rng, 60.0, TOTAL);
+            let voice = place(VOICE.start, &speech(&mut rng, VOICE.len()), TOTAL);
+            let input = mix(&[&room, &voice]);
+            for (silence, early) in [(600, 250), (800, 200), (1000, 200)] {
+                let events = run(&input, silence, early).await;
+                assert_one_turn(&events, VOICE, silence);
+            }
+        }
+
+        #[tokio::test]
+        async fn speech_over_a_steady_fan_commits_once_and_the_fan_alone_never_uploads() {
+            let mut rng = Rng(0x5eed_0002);
+            let fan = white(&mut rng, 1_500.0, TOTAL);
+            let voice = place(VOICE.start, &speech(&mut rng, VOICE.len()), TOTAL);
+            let input = mix(&[&fan, &voice]);
+            for (silence, early) in [(600, 250), (800, 200), (1000, 200)] {
+                let events = run(&input, silence, early).await;
+                assert_one_turn(&events, VOICE, silence);
+                // The fan's cold start opens a turn, but nothing of it is sent.
+                assert!(
+                    events
+                        .iter()
+                        .all(|e| !matches!(e, Seen::Early(r) if r.end <= VOICE.start)),
+                    "{events:?}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn speech_over_loud_fluctuating_sound_is_committed_within_the_hard_bound() {
+            for seed in 0..32 {
+                let mut rng = Rng(0x5eed_0100 + seed);
+                let total = 40 * SECOND;
+                let at = 20 * SECOND;
+                let voice = at..at + 3 * SECOND / 2;
+                let room = wandering(&mut rng, 3_000.0, 8_000.0, total);
+                let speech = place(at, &speech(&mut rng, voice.len()), total);
+                let events = run(&mix(&[&room, &speech]), 1_600, 200).await;
+                assert_bounded(&events);
+                let turns = commits(&events);
+                // Every voiced sample reaches a commit, each within the hard
+                // bound of being spoken. A room louder than the voice is
+                // allowed to cost chunked transcription, never the words.
+                let covering: Vec<_> = turns
+                    .iter()
+                    .filter(|t| t.start < voice.end && t.end > voice.start)
+                    .collect();
+                assert!(
+                    voice.clone().all(|i| covering.iter().any(|t| t.contains(&i))),
+                    "seed {seed}: {turns:?}"
+                );
+                for turn in covering {
+                    let heard = turn.start.max(voice.start);
+                    assert!(turn.end <= heard + HARD_BOUND + BLOCK, "seed {seed}: {turn:?}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn forty_seconds_of_noise_stays_bounded_and_steady_noise_sends_nothing() {
+            let total = 40 * SECOND;
+            let mut rng = Rng(0x5eed_0003);
+            for rms in [1_500.0, 2_500.0, 6_000.0] {
+                let steady = mix(&[&white(&mut rng, rms, total)]);
+                let events = run(&steady, 1_600, 200).await;
+                assert!(
+                    events
+                        .iter()
+                        .all(|e| !matches!(e, Seen::Commit(..) | Seen::Early(_))),
+                    "steady {rms}: {events:?}"
+                );
+            }
+            let loud = mix(&[&wandering(&mut rng, 3_000.0, 8_000.0, total)]);
+            let events = run(&loud, 1_600, 200).await;
+            assert_bounded(&events);
+        }
+
+        #[tokio::test]
+        async fn once_a_loud_room_falls_quiet_normal_speech_commits_promptly_again() {
+            let mut rng = Rng(0x5eed_0005);
+            let total = 30 * SECOND;
+            let voice = 22 * SECOND..22 * SECOND + 3 * SECOND / 2;
+            for loud in [
+                wandering(&mut rng, 3_000.0, 8_000.0, 15 * SECOND),
+                white(&mut rng, 6_000.0, 15 * SECOND),
+            ] {
+                let room = white(&mut rng, 60.0, total);
+                let speech = place(voice.start, &speech(&mut rng, voice.len()), total);
+                let events = run(&mix(&[&room, &loud, &speech]), 800, 200).await;
+                assert_bounded(&events);
+                let late: Vec<_> = commits(&events)
+                    .into_iter()
+                    .filter(|t| t.end > 16 * SECOND)
+                    .collect();
+                assert_eq!(late.len(), 1, "{events:?}");
+                assert!(late[0].start <= voice.start && late[0].end >= voice.end);
+                assert!(late[0].end - voice.end <= SECOND * 6 / 5, "{late:?}");
+            }
+        }
+
+        // Follow-up from a live test: a 3 s sentence spoken ~7 s after the
+        // previous command came back as one word.
+        #[tokio::test]
+        async fn a_sentence_after_room_noise_commits_whole_as_one_clip() {
+            for seed in 0..16 {
+                for peak in [1_500.0, 2_000.0, 3_500.0, 6_000.0] {
+                    let mut rng = Rng(0x5eed_0200 + seed);
+                    let total = 16 * SECOND;
+                    let first = SECOND..2 * SECOND;
+                    let voice = 9 * SECOND..12 * SECOND;
+                    let room = room(&mut rng, 300.0, 600.0, total);
+                    let a = place(first.start, &sentence(&mut rng, peak, first.len()), total);
+                    let b = place(voice.start, &sentence(&mut rng, peak, voice.len()), total);
+                    let input = mix(&[&room, &a, &b]);
+                    let events = run(&input, 800, 200).await;
+                    let covering: Vec<_> = events
+                        .iter()
+                        .filter_map(|e| match e {
+                            Seen::Commit(r, reuse) if r.start < voice.end && r.end > voice.start => {
+                                Some((r.clone(), *reuse))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let context = format!("seed {seed} peak {peak}: {events:?}");
+                    // The knocks between the two commands are never sent.
+                    assert!(
+                        commits(&events).iter().all(|r| (r.start < first.end && r.end > first.start)
+                            || (r.start < voice.end && r.end > voice.start)),
+                        "{context}"
+                    );
+                    assert_eq!(covering.len(), 1, "{context}");
+                    let (clip, reuse) = &covering[0];
+                    assert!(clip.start <= voice.start && clip.end >= voice.end, "{context}");
+                    assert!(clip.end - voice.end <= SECOND * 6 / 5, "{context}");
+                    // A speculative transcript may stand in only if what it
+                    // left out of the sentence is quieter than the room.
+                    if *reuse {
+                        let early = events.iter().rev().find_map(|e| match e {
+                            Seen::Early(r) if r.start == clip.start => Some(r.end),
+                            _ => None,
+                        });
+                        let end = early.expect("a reused commit had an early clip");
+                        if end < voice.end {
+                            let rms = |x: &[f32]| {
+                                (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
+                            };
+                            let left = end..voice.end;
+                            assert!(rms(&b[left.clone()]) < rms(&room[left]), "{context}");
+                        }
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_long_monologue_is_chunked_at_the_hard_bound_not_dropped_at_30_s() {
+            let mut rng = Rng(0x5eed_0004);
+            let total = 35 * SECOND;
+            let room = white(&mut rng, 60.0, total + 2 * SECOND);
+            let voice = place(0, &speech(&mut rng, total), total + 2 * SECOND);
+            let events = run(&mix(&[&room, &voice]), 1_600, 200).await;
+            assert_bounded(&events);
+            let turns = commits(&events);
+            assert!(turns.len() >= 4, "{turns:?}");
+            assert!(
+                (0..total).step_by(BLOCK).all(|i| turns.iter().any(|t| t.contains(&i))),
+                "{turns:?}"
+            );
+            // Speculation stops once its budget is spent.
+            let early: usize = events
+                .iter()
+                .filter_map(|e| match e {
+                    Seen::Early(r) => Some(r.len()),
+                    _ => None,
+                })
+                .sum();
+            assert!(early <= turns.len() * super::super::SPECULATIVE_BUDGET);
+        }
+    }
+}

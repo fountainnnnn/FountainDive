@@ -1,0 +1,21 @@
+[project]
+name = "fountaindive-vlx"
+version = "0.1.0"
+requires-python = "==3.12.*"
+dynamic = ["dependencies"]
+
+[tool.setuptools.packages.find]
+include = ["fountaindive_vlx*"]
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.txt"]}
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "--import-mode=importlib"
+markers = ["gpu: real local VLX-Decide checkpoint and CUDA device (opt in with FOUNTAINDIVE_RUN_GPU_TESTS=1)"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 96

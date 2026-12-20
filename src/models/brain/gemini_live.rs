@@ -1,0 +1,313 @@
+//! Gemini Live setup, media and function response framing.
+use base64::{Engine, engine::general_purpose::STANDARD};
+use futures::future::BoxFuture;
+use serde_json::{Value, json};
+use url::Url;
+
+use super::{
+    ModelError, MotorMode, ProfileConfig, media, tools,
+    transport::{Socket, Transport, invalid_response, receive_live as receive, send},
+};
+pub(in crate::models) use crate::models::exchange::interactive::Live;
+use crate::{
+    config::EpochSnapshot,
+    models::{
+        Pcm,
+        exchange::{
+            interactive::{
+                AudioPolicy, Completion, Event, Frames, InteractiveWire, Outbound, ToolCall,
+                instruction_parts,
+            },
+            usage::gemini_usage,
+        },
+    },
+};
+
+const API_PATH: &str =
+    "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+
+pub(in crate::models) fn endpoint(base: &str) -> Result<Url, ModelError> {
+    let mut url = super::transport::parse_endpoint(base)?;
+    if !matches!(url.scheme(), "ws" | "wss") {
+        return Err(ModelError::Config(
+            "Gemini Live endpoint must use ws:// or wss://".into(),
+        ));
+    }
+    let path = url.path().trim_end_matches('/');
+    let prefix = path.strip_suffix(API_PATH).unwrap_or(path);
+    url.set_path(&format!("{prefix}{API_PATH}"));
+    Ok(url)
+}
+
+pub(in crate::models) fn route(profile: &ProfileConfig) -> Result<(Url, &str), ModelError> {
+    let model = profile.model.as_deref().unwrap_or("gemini-4-live");
+    Ok((
+        endpoint(profile.endpoint_url()?)?,
+        model.strip_prefix("models/").unwrap_or(model),
+    ))
+}
+
+#[derive(Clone)]
+struct GeminiLive {
+    model: String,
+    stable_prefix: bool,
+}
+
+impl Live {
+    pub(in crate::models) fn new(
+        profile: &ProfileConfig,
+        key: Option<&str>,
+    ) -> Result<Self, ModelError> {
+        Self::with_motor(profile, key, MotorMode::Unspecified)
+    }
+
+    pub(in crate::models) fn with_motor(
+        profile: &ProfileConfig,
+        key: Option<&str>,
+        motor: MotorMode,
+    ) -> Result<Self, ModelError> {
+        let (url, model) = route(profile)?;
+        let transport = Transport::new(url.as_str(), key, "x-goog-api-key")?;
+        let wire = GeminiLive {
+            model: format!("models/{model}"),
+            stable_prefix: profile
+                .cache
+                .as_ref()
+                .is_some_and(|c| c.gemini_prefix == Some(true)),
+        };
+        Ok(Self::with_wire(transport, wire, motor, false))
+    }
+}
+
+fn gemini_declarations(mut tools: Vec<Value>) -> Vec<Value> {
+    for decl in &mut tools {
+        tools::strip_additional_properties(decl);
+    }
+    tools
+}
+
+impl InteractiveWire for GeminiLive {
+    fn setup<'a>(
+        &'a self,
+        socket: &'a mut Socket,
+        prefix: &'a EpochSnapshot,
+        tools: Option<Vec<Value>>,
+    ) -> BoxFuture<'a, Result<(), ModelError>> {
+        Box::pin(async move {
+            let mut setup = json!({
+                "model":self.model, "generationConfig":{"responseModalities":["AUDIO"]},
+                "inputAudioTranscription":{}, "outputAudioTranscription":{}
+            });
+            if let Some(tools) = tools {
+                let parts: Vec<_> = instruction_parts(prefix, self.stable_prefix)
+                    .into_iter()
+                    .map(|text| json!({"text":text}))
+                    .collect();
+                if !parts.is_empty() {
+                    setup["systemInstruction"] = json!({"parts":parts});
+                }
+                setup["tools"] = json!([{"functionDeclarations":gemini_declarations(tools)}]);
+            }
+            send(socket, json!({"setup":setup})).await?;
+            let ack = receive(socket).await?.ok_or_else(invalid_response)?;
+            if !ack["setupComplete"].is_object() {
+                return Err(ModelError::Protocol("Expected Gemini setupComplete".into()));
+            }
+            Ok(())
+        })
+    }
+
+    fn audio_policy(&self) -> AudioPolicy {
+        AudioPolicy::Continuous
+    }
+
+    fn encode(&mut self, message: Outbound<'_>) -> Frames {
+        match message {
+            Outbound::Text(text) => json!({"realtimeInput":{"text":text}}),
+            Outbound::Audio(pcm) => {
+                let bytes: Vec<_> = pcm.into_iter().flat_map(i16::to_le_bytes).collect();
+                json!({"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":STANDARD.encode(bytes)}}})
+            }
+            Outbound::Image(data) => {
+                json!({"realtimeInput":{"video":{"mimeType":"image/jpeg","data":data}}})
+            }
+            Outbound::Commit => json!({"realtimeInput":{"audioStreamEnd":true}}),
+            Outbound::Answers { items, .. } => {
+                let responses: Vec<_> = items
+                    .into_iter()
+                    .map(|answer| {
+                        let response = if answer.correction {
+                            answer.output
+                        } else {
+                            json!({"result":answer.output})
+                        };
+                        json!({"id":answer.id,"name":answer.name,"response":response})
+                    })
+                    .collect();
+                json!({"toolResponse":{"functionResponses":responses}})
+            }
+            Outbound::Respond => unreachable!("Gemini generates its own response"),
+        }.into()
+    }
+
+    fn decode(
+        &mut self,
+        value: Value,
+        _: &dyn Fn(Option<&str>) -> bool,
+    ) -> Result<Vec<Event>, ModelError> {
+        let mut events = Vec::new();
+        if value.get("goAway").is_some() {
+            events.push(Event::Rotate);
+        }
+        if let Some(usage) = value.get("usageMetadata") {
+            events.push(Event::Usage(gemini_usage(usage)));
+        }
+        if let Some(call) = value.get("toolCall") {
+            let calls = call["functionCalls"]
+                .as_array()
+                .filter(|calls| !calls.is_empty())
+                .ok_or_else(|| {
+                    ModelError::Protocol("Expected a nonempty functionCalls array".into())
+                })?;
+            events.push(Event::Calls(
+                calls
+                    .iter()
+                    .map(|call| ToolCall {
+                        id: call["id"].as_str().unwrap_or_default().into(),
+                        name: call["name"].as_str().unwrap_or_default().into(),
+                        args: Ok(call.get("args").cloned().unwrap_or_else(|| json!({}))),
+                    })
+                    .collect(),
+            ));
+        }
+        let content = &value["serverContent"];
+        if content["interrupted"] == true {
+            events.push(Event::Interrupted);
+        }
+        if let Some(text) = content["inputTranscription"]["text"].as_str() {
+            events.push(Event::Transcript(text.into()));
+        }
+        if content["interrupted"] != true {
+            for part in content["modelTurn"]["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                if let Some(data) = part.get("inlineData") {
+                    events.push(Event::Audio(decode_audio(data)?));
+                }
+                if let Some(text) = part["text"].as_str() {
+                    events.push(Event::Text(text.into()));
+                }
+            }
+            if let Some(text) = content["outputTranscription"]["text"].as_str() {
+                events.push(Event::Text(text.into()));
+            }
+        }
+        if let Some(ids) = value["toolCallCancellation"]["ids"].as_array() {
+            events.push(Event::Withdraw(
+                ids.iter()
+                    .map(|id| id.as_str().map(String::from).ok_or_else(invalid_response))
+                    .collect::<Result<_, _>>()?,
+            ));
+        }
+        if content["turnComplete"] == true {
+            events.push(Event::Done {
+                id: None,
+                usage: Value::Null,
+                status: Completion::Completed,
+            });
+        }
+        Ok(events)
+    }
+}
+
+fn decode_audio(data: &Value) -> Result<Pcm, ModelError> {
+    let mime = data["mimeType"].as_str().ok_or_else(invalid_response)?;
+    if !matches!(mime, "audio/pcm;rate=24000" | "audio/pcm") {
+        return Err(ModelError::Protocol("Expected 24 kHz PCM audio".into()));
+    }
+    media::pcm(data["data"].as_str().ok_or_else(invalid_response)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{control::ExecutionMode, models::brain::history};
+
+    fn pcm(mime: &str, bytes: &[u8]) -> Value {
+        json!({ "mimeType": mime, "data": STANDARD.encode(bytes) })
+    }
+
+    #[test]
+    fn audio_is_little_endian_16_bit_samples_in_order() {
+        let bytes = [0x01, 0x00, 0xff, 0xff, 0x00, 0x80, 0xff, 0x7f];
+        for mime in ["audio/pcm;rate=24000", "audio/pcm"] {
+            let samples = decode_audio(&pcm(mime, &bytes)).unwrap();
+            assert_eq!(samples, [1, -1, i16::MIN, i16::MAX]);
+        }
+        assert!(decode_audio(&pcm("audio/pcm", &[])).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_half_sample_is_rejected_instead_of_silently_dropped() {
+        for len in [1, 3, 101] {
+            assert!(
+                decode_audio(&pcm("audio/pcm", &vec![0; len])).is_err(),
+                "{len}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_formats_and_malformed_events_are_protocol_errors() {
+        let bad = [
+            pcm("audio/pcm;rate=16000", &[0, 0]),
+            json!({ "data": "AAA=" }),
+            json!({ "mimeType": "audio/pcm" }),
+            json!({ "mimeType": "audio/pcm", "data": "not base64!" }),
+        ];
+        for data in bad {
+            assert!(
+                matches!(decode_audio(&data), Err(ModelError::Protocol(_))),
+                "{data}"
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_declarations_omit_additional_properties_across_modes() {
+        fn has_additional_properties(value: &Value) -> bool {
+            match value {
+                Value::Object(map) => {
+                    map.contains_key("additionalProperties")
+                        || map.values().any(has_additional_properties)
+                }
+                Value::Array(items) => items.iter().any(has_additional_properties),
+                _ => false,
+            }
+        }
+
+        for motor in [
+            super::super::MotorMode::Direct,
+            super::super::MotorMode::Grounded,
+            super::super::MotorMode::Unspecified,
+        ] {
+            for mode in [
+                ExecutionMode::Standard,
+                ExecutionMode::StepConfirm,
+                ExecutionMode::DryRun,
+                ExecutionMode::Guide,
+            ] {
+                let decls = gemini_declarations(history::declarations_for_mode(motor, mode, true));
+                assert!(!decls.is_empty());
+                for decl in &decls {
+                    assert!(
+                        !has_additional_properties(decl),
+                        "unexpected additionalProperties in Gemini declaration {motor:?}/{mode:?}: {decl}"
+                    );
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>FountainDive</string>
+  <key>CFBundleDisplayName</key><string>FountainDive</string>
+  <key>CFBundleIdentifier</key><string>io.github.fountaindive.app</string>
+  <key>CFBundleExecutable</key><string>FountainDive</string>
+  <key>CFBundleIconFile</key><string>FountainDive</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.4.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>FountainDive listens for your spoken requests.</string>
+  <key>NSAppleEventsUsageDescription</key><string>FountainDive opens and switches apps for you.</string>
+</dict>
+</plist>

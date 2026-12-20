@@ -1,0 +1,27 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Environment and credentials
+.env
+*.env
+.env.*
+*.key
+*.pem
+
+# Python environments and caches
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Local-only files (models are downloaded by macos/install.sh)
+/models/
+/research/
+/app-launcher/
+/.claude/
+*.log

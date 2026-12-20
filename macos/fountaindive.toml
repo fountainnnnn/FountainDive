@@ -1,0 +1,48 @@
+# FountainDive's default Mac setup: Muse Ember on OpenRouter as the brain,
+# whisper large-v3-turbo running locally for speech.
+# Installed to ~/.config/fountaindive/fountaindive.toml by macos/install.sh.
+# Store your key with: fountaindive credential set openrouter --stdin
+version = 1
+
+[routing]
+brain = "ember"
+speech = "ears"
+
+[providers.ember]
+kind = "openai-compat"
+endpoint = "https://openrouter.ai/api/v1"
+model = "meta/muse-ember-1.1"
+reasoning_effort = "low"
+vision_max_edge = 1920
+credential_name = "openrouter"
+
+# Local whisper-server started by launch.sh (free, private, ~0.8 s a sentence).
+[providers.ears]
+kind = "openai-transcribe"
+endpoint = "http://127.0.0.1:8178/v1"
+model = "whisper-1"
+
+# Alternative brain: most accurate in our screening, slower (~4 s a step).
+# Switch with brain = "flash".
+[providers.flash]
+kind = "openai-compat"
+endpoint = "https://openrouter.ai/api/v1"
+model = "google/gemini-3.8-flash"
+reasoning_effort = "medium"
+vision_max_edge = 1920
+credential_name = "openrouter"
+
+[control]
+model_timeout_secs = 150
+wake_enabled = true
+wake_words = ["hey dive", "hi dive", "okay dive", "ok dive", "heydive", "hey-dive", "hi-dive"]
+action_block_enabled = true
+pacing = "fast"
+min_silence_ms = 1000
+early_asr_ms = 200
+
+[ui]
+motion_trail = true
+
+[memory]
+enabled = true

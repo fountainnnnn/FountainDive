@@ -1,0 +1,129 @@
+//! Local patch: decide from the screen whether an action sends a message or
+//! submits a form, in any app or website, instead of matching app names.
+//! A small vision model looks at the current screenshot and the action. The
+//! answer is YES (ask the user first) or NO (go ahead). Anything that is not a
+//! clear NO, including errors and timeouts, counts as YES.
+use std::time::Duration;
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use image::{DynamicImage, RgbaImage, codecs::jpeg::JpegEncoder, imageops::FilterType};
+
+/// The judge model, from FOUNTAINDIVE_SEND_JUDGE (set by the launcher).
+/// Unset in tests and plain CLI runs, where the older app-based rule applies.
+pub(super) fn model() -> Option<String> {
+    std::env::var("FOUNTAINDIVE_SEND_JUDGE")
+        .ok()
+        .map(|m| m.trim().to_owned())
+        .filter(|m| !m.is_empty())
+}
+
+fn key() -> Option<String> {
+    let path = crate::config::default_config_dir()?.join("env");
+    std::fs::read_to_string(path).ok()?.lines().find_map(|line| {
+        line.strip_prefix("openrouter=")
+            .map(|k| k.trim().trim_matches(['\'', '"']).to_owned())
+    })
+}
+
+const QUESTION: &str = "You check one computer action before it runs. Look at the screenshot and the \
+action. Reply with exactly YES or NO.\n\
+YES if the action would send a message, email, chat, post, comment or reply to other people, or \
+submit a form to a person or organisation (application, sign-up, order, payment, booking, contact \
+or feedback form).\n\
+NO for searching, navigating, opening apps, logging in, editing or saving a document or note, \
+typing a new line in a document";
+/// Local patch: prompting an AI assistant is exempt only on the user's own
+/// words (typed, wake word or a Confirm click). On overheard speech it asks.
+const AI_EXEMPT: &str = ", and for sending a prompt to an AI assistant (Claude, ChatGPT, Codex, Gemini).";
+const AI_SENDS: &str = ". Sending a prompt or message to an AI assistant (Claude, ChatGPT, Codex, Gemini) \
+counts as sending: YES.";
+
+fn question(ai_exempt: bool, action: &str) -> String {
+    let ai = if ai_exempt { AI_EXEMPT } else { AI_SENDS };
+    format!("{QUESTION}{ai}\nAction: {action}")
+}
+
+fn jpeg(frame: &RgbaImage) -> Option<String> {
+    let image = DynamicImage::ImageRgba8(frame.clone());
+    let image = if image.width() > 1280 {
+        image.resize(1280, 1280 * image.height() / image.width().max(1), FilterType::Triangle)
+    } else {
+        image
+    };
+    let mut bytes = Vec::new();
+    JpegEncoder::new_with_quality(&mut bytes, 80)
+        .encode_image(&image.to_rgb8())
+        .ok()?;
+    Some(STANDARD.encode(bytes))
+}
+
+/// True when the action needs the user's confirmation.
+pub(super) async fn sends_or_submits(
+    model: &str,
+    frame: &RgbaImage,
+    action: &str,
+    ai_exempt: bool,
+) -> bool {
+    let started = std::time::Instant::now();
+    let answer = ask(model, frame, action, ai_exempt).await;
+    let yes = !matches!(answer.as_deref(), Some(a) if a.trim_start().to_ascii_uppercase().starts_with("NO"));
+    tracing::warn!(
+        action,
+        answer = answer.as_deref().unwrap_or("<no answer>"),
+        ms = started.elapsed().as_millis() as u64,
+        ai_exempt,
+        confirm = yes,
+        "send check"
+    );
+    yes
+}
+
+async fn ask(model: &str, frame: &RgbaImage, action: &str, ai_exempt: bool) -> Option<String> {
+    let key = key()?;
+    let frame = frame.clone();
+    let image = tokio::task::spawn_blocking(move || jpeg(&frame)).await.ok()??;
+    let body = serde_json::json!({
+        "model": model,
+        "max_tokens": 300,
+        "reasoning": {"effort": "minimal"},
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": question(ai_exempt, action)},
+            {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{image}")}}
+        ]}]
+    });
+    let reply = reqwest::Client::new()
+        .post("https://openrouter.ai/api/v1/chat/completions")
+        .bearer_auth(key)
+        .json(&body)
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+        .ok()?;
+    let value: serde_json::Value = reply.json().await.ok()?;
+    value["choices"][0]["message"]["content"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_a_clear_no_skips_the_confirmation() {
+        let yes = |a: Option<&str>| !matches!(a, Some(a) if a.trim_start().to_ascii_uppercase().starts_with("NO"));
+        assert!(!yes(Some("NO")));
+        assert!(!yes(Some(" no.")));
+        assert!(yes(Some("YES")));
+        assert!(yes(Some("")));
+        assert!(yes(None));
+    }
+
+    #[test]
+    fn overheard_turns_get_no_ai_assistant_exemption() {
+        let trusted = super::question(true, "press Return");
+        assert!(trusted.contains("and for sending a prompt to an AI assistant"));
+        assert!(trusted.ends_with("Gemini).\nAction: press Return"));
+        let overheard = super::question(false, "press Return");
+        assert!(overheard.contains("counts as sending: YES."));
+        assert!(!overheard.contains("and for sending a prompt"));
+    }
+}
