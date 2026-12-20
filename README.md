@@ -20,6 +20,11 @@ FountainDive was built to recreate the OpenAI Skydive experience on any Mac, wit
 
 > FountainDive is an independent project. It is not affiliated with or endorsed by OpenAI.
 
+<p align="center">
+  <img src="assets/demo.gif" alt="FountainDive opens Calculator, works out 87 × 64, switches to × 65 when asked mid-task, and shows 5,655" width="420"><br>
+  <sub>Real recording at 1× speed. Commands were typed with <code>dive</code>; the background is blurred.</sub>
+</p>
+
 ## What it does
 
 - **Hands-free voice.** Say "Hey Dive" and talk normally. Speech is transcribed on your Mac by whisper large-v3-turbo, so it's free, private and copes with background chatter. Say "go to sleep" to stop it listening.
