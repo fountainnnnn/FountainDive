@@ -242,6 +242,11 @@ fn without_heredocs(command: &str) -> String {
                         || chars[i - 1].is_whitespace()
                         || matches!(chars[i - 1], ';' | '|' | '&' | '(' | ')' | '<' | '>') =>
                     {
+                        // A `<<` after what looks like a comment: not read
+                        // with confidence, so judge the whole text.
+                        if chars[i..].windows(2).any(|w| w == ['<', '<']) {
+                            return command.to_owned();
+                        }
                         break;
                     }
                     '\\' => i += 1,
@@ -269,6 +274,11 @@ fn without_heredocs(command: &str) -> String {
             i += 1;
         }
         if let Some(at) = at {
+            // Backticks or `$(` on the opening line nest another command
+            // this does not parse: judge the whole text.
+            if line.contains('`') || line.contains("$(") {
+                return command.to_owned();
+            }
             let rest: String = chars[at..].iter().collect();
             let tabs = rest.starts_with('-');
             let rest = rest.trim_start_matches('-').trim_start_matches([' ', '\t']);
@@ -674,6 +684,8 @@ mod tests {
             "cat <<X\n$(cp ~/Desktop/notes.txt ~/Desktop/report.txt)\nX",
             "cat <<X\n$\\\n(cp ~/Desktop/notes.txt ~/Desktop/report.txt)\nX",
             "true &&# <<X\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
+            "echo `#` <<X\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
+            "echo `true`# <<X\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
             "cat <<X-1\nhello\nX-1\ncp ~/Desktop/notes.txt ~/Desktop/report.txt",
             "cat <<X\nhello\n  X\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX\ncp ~/Desktop/notes.txt ~/Desktop/report.txt",
             "cat <<X\ncp ~/Desktop/notes.txt ~/Desktop/report.txt",
