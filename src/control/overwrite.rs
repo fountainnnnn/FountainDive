@@ -195,15 +195,24 @@ fn loses_data(path: &Path, since: Option<SystemTime>) -> Option<String> {
 /// made a Python script's lines look like shells and moves.
 fn without_heredocs(command: &str) -> String {
     let mut out = Vec::new();
-    let mut ending: Option<String> = None;
+    // (delimiter, strip leading tabs, body is literal, body lines so far)
+    let mut ending: Option<(String, bool, bool, Vec<&str>)> = None;
     // Quote state carries across lines: a `<<` inside a quoted string (or
     // inside `$(( ))` arithmetic) is not a here-document, and treating it as
     // one would hide the real commands on the lines after it.
     let mut quote: Option<char> = None;
     for line in command.split('\n') {
-        if let Some(end) = &ending {
-            if line.trim() == end {
+        if let Some((end, tabs, literal, lines)) = &mut ending {
+            let shown = if *tabs { line.trim_start_matches('\t') } else { line };
+            if shown == end {
+                // An unquoted delimiter lets the shell run `$( )` and
+                // backticks inside the body: keep such a body in view.
+                if !*literal && lines.iter().any(|l| l.contains("$(") || l.contains('`')) {
+                    out.append(lines);
+                }
                 ending = None;
+            } else {
+                lines.push(line);
             }
             continue;
         }
@@ -228,6 +237,8 @@ fn without_heredocs(command: &str) -> String {
                     }
                 }
                 None => match c {
+                    // A comment: nothing after it on this line is shell.
+                    '#' if i == 0 || chars[i - 1].is_whitespace() || chars[i - 1] == ';' => break,
                     '\\' => i += 1,
                     '\'' | '"' => quote = Some(c),
                     '(' if chars.get(i + 1) == Some(&'(') => {
@@ -254,16 +265,25 @@ fn without_heredocs(command: &str) -> String {
         }
         if let Some(at) = at {
             let rest: String = chars[at..].iter().collect();
-            let rest = rest.trim_start_matches(['-', '~']).trim_start();
-            let word: String = rest
-                .trim_start_matches(['\'', '"'])
+            let tabs = rest.starts_with('-');
+            let rest = rest.trim_start_matches('-').trim_start_matches([' ', '\t']);
+            // The delimiter is the whole word, as the shell reads it.
+            let raw: String = rest
                 .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .take_while(|c| !c.is_whitespace() && !matches!(c, ';' | '|' | '&' | '<' | '>' | '(' | ')'))
                 .collect();
-            if !word.is_empty() {
-                ending = Some(word);
+            let literal = raw.contains(['\'', '"', '\\']);
+            let word: String = raw.chars().filter(|c| !matches!(c, '\'' | '"' | '\\')).collect();
+            if word.is_empty() || word.contains(['$', '`']) {
+                // Not a delimiter this reads with confidence: judge everything.
+                return command.to_owned();
             }
+            ending = Some((word, tabs, literal, Vec::new()));
         }
+    }
+    // A here-document that never ends: judge the whole text as written.
+    if ending.is_some() {
+        return command.to_owned();
     }
     out.join("\n")
 }
@@ -643,6 +663,14 @@ mod tests {
             "echo \"<<X\"\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
             "echo '<<X'\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
             "n=$((1<<X))\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
+            "# see <<X\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
+            "true # <<X\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
+            "bash <<X\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
+            "cat <<X\n$(cp ~/Desktop/notes.txt ~/Desktop/report.txt)\nX",
+            "cat <<X-1\nhello\nX-1\ncp ~/Desktop/notes.txt ~/Desktop/report.txt",
+            "cat <<X\nhello\n  X\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX\ncp ~/Desktop/notes.txt ~/Desktop/report.txt",
+            "cat <<X\ncp ~/Desktop/notes.txt ~/Desktop/report.txt",
+            "cat <<X | sh\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
             "echo \"a\n<<X\"\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
         ] {
             assert!(asks(hidden, h), "{hidden}");
