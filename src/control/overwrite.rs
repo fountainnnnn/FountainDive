@@ -276,7 +276,16 @@ fn without_heredocs(command: &str) -> String {
         if let Some(at) = at {
             // Backticks or `$(` on the opening line nest another command
             // this does not parse: judge the whole text.
-            if line.contains('`') || line.contains("$(") {
+            // The same for `${`, `$[`, a second `<<`, and a line continuation on
+            // this or any earlier line (the shell joins those lines, so the
+            // opener is not what this line alone shows).
+            if line.contains('`')
+                || line.contains("$(")
+                || line.contains("${")
+                || line.contains("$[")
+                || line.matches("<<").count() > 1
+                || out.iter().any(|l| l.ends_with('\\'))
+            {
                 return command.to_owned();
             }
             let rest: String = chars[at..].iter().collect();
@@ -685,6 +694,9 @@ mod tests {
             "cat <<X\n$\\\n(cp ~/Desktop/notes.txt ~/Desktop/report.txt)\nX",
             "true &&# <<X\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
             "echo `#` <<X\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
+            "cat <<X \\\n| sh\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
+            "echo ${a:-<<X}\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
+            "echo $[1<<X]\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
             "echo `true`# <<X\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
             "cat <<X-1\nhello\nX-1\ncp ~/Desktop/notes.txt ~/Desktop/report.txt",
             "cat <<X\nhello\n  X\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX\ncp ~/Desktop/notes.txt ~/Desktop/report.txt",
