@@ -64,7 +64,8 @@ The pill appears at the top centre of the screen. Say **"Hey Dive, what's on my 
 - **Stop.** Click the round stop button or press Esc twice. It keeps listening.
 - **Stop listening.** Say "go to sleep". Say "Hey Dive" to wake it.
 - **Type.** Click the I-beam on the pill, or use `dive "…"` from a terminal.
-- **Confirmations.** It asks before sending a message or permanently deleting something. Say yes or no, or click Allow or Cancel.
+- **Confirmations.** It asks before sending a message or permanently deleting something. Say yes or no, or click Allow or Cancel. Removing only something it made earlier in the same task, or a path that does not exist, does not ask.
+- **Ready while it double-checks.** After the answer is shown, Dive may still check its work in the background. It already counts as ready: a new request starts at once, and the check shows only if it finds something to fix.
 
 ## 4. Settings
 

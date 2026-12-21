@@ -21,6 +21,9 @@ pub(in crate::models) enum FinishOnSuccess {
     Never,
     OnExecuted,
     OnConfirmed,
+    /// Local patch: a script, launch, focus or action block whose outcome
+    /// Dive itself can confirm (see `exchange::bounded::verified_finish`).
+    OnVerified,
 }
 
 impl FinishOnSuccess {
@@ -29,6 +32,7 @@ impl FinishOnSuccess {
             "annotate" | "circle" | "box" | "arrow" | "label" | "clear" | "key" | "text"
             | "move" | "element" => Self::OnExecuted,
             "click" | "drag" | "scroll" => Self::OnConfirmed,
+            "semantic_action" | "action_block" => Self::OnVerified,
             _ => Self::Never,
         }
     }
@@ -220,7 +224,7 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         ),
         function(
             "semantic_action",
-            "Request a native action: focus_window, launch_app, open_url, clipboard_paste, or a fast shortcut that needs no screen: run_shell (target is a zsh command; returns its output), applescript (target is AppleScript for Mac apps such as Notes, Finder, Calendar, Safari; returns its result), read_url (target is a URL; returns the page as plain text), read_screen (target empty; returns every line of text on the main screen with its x,y position, exactly as written, in any language), watch_video (target is a video URL or file path, or empty for the video in the browser tab or player in front; optional from/to in seconds pick a part; returns the transcript with times, and stills from the video follow as images). Use click or key to minimize or close a window.",
+            "Request a native action: focus_window, launch_app, open_url, clipboard_paste, or a fast shortcut that needs no screen: run_shell (target is a zsh command; returns its output), applescript (target is AppleScript for Mac apps such as Notes, Finder, Calendar, Safari; returns its result), read_url (target is a URL, or \"URL @N\" to read on from character N; returns the page's main text with its place in the whole page, and the links in it to follow), read_screen (target empty; returns every line of text on the main screen with its x,y position, exactly as written, in any language), watch_video (target is a video URL or file path, or empty for the video in the browser tab or player in front; optional from/to in seconds pick a part; returns the transcript with times, and stills from the video follow as images). Use click or key to minimize or close a window.",
             json!({
                 // Local patch: intent is one name from a fixed list. Models
                 // wrote a description here instead ("Create folder on
@@ -303,9 +307,15 @@ pub(in crate::models) fn allow_finish_on_success(tools: &mut [Value]) {
         if FinishOnSuccess::for_tool(tool["name"].as_str().unwrap_or_default())
             != FinishOnSuccess::Never
         {
+            // Local patch: the closing words come with the step, so a step
+            // Dive can confirm ends the task without another model turn.
             tool["parameters"]["properties"]["finish_on_success"] = json!({
                 "type":"boolean",
-                "description":"Set true when this single action completes the user's request and no further step or written answer is needed."
+                "description":"Set true only when this step completes the user's whole request, and put what you will tell the user afterwards in closing. If Dive confirms the step worked (a command or AppleScript that exited successfully and printed nothing, the launched app in front, the window focused, every step of a block done), it shows closing and the task ends with no further turn; otherwise the result comes back to you as usual. Never use it when your answer depends on what the step returns (read_url, read_screen, a command whose output you need)."
+            });
+            tool["parameters"]["properties"]["closing"] = json!({
+                "type":"string",
+                "description":"With finish_on_success: your final words to the user, written as if the step worked (for example \"Done — Chess is open.\")."
             });
         }
     }
@@ -544,7 +554,7 @@ fn check_fields(name: &str, args: &Value, chat: bool) -> Result<(), ModelError> 
         .ok_or_else(|| invalid("Unknown desktop tool"))?;
     if args.as_object().is_some_and(|args| {
         args.keys().any(|key| {
-            !(chat && key == "finish_on_success")
+            !(chat && (key == "finish_on_success" || key == "closing"))
                 && schema["parameters"]["properties"].get(key).is_none()
         })
     }) {
@@ -594,6 +604,9 @@ pub(in crate::models) fn checked(
             Some(Value::Bool(true)) => FinishOnSuccess::for_tool(name),
             Some(_) => return Err(invalid("finish_on_success must be a boolean").into()),
         };
+        if args.get("closing").is_some_and(|c| !c.is_string() && !c.is_null()) {
+            return Err(invalid("closing must be a string").into());
+        }
         let update = parse(name, &args).and_then(validated)?;
         check_fields(name, &args, chat)?;
         Ok((update, finish))
@@ -843,9 +856,34 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
                     }
                 }
             }
-            return serde_json::from_value(steps)
-                .map(Update::Block)
-                .map_err(|_| invalid("Expected 1 to 10 complete action steps"));
+            // Local patch: say which step is wrong and how a step looks. The
+            // bare "Expected 1 to 10 complete action steps" left the model
+            // guessing; after two rejections it stopped using blocks for the
+            // rest of a task and drew a diagram one action per turn.
+            let detail = match &steps {
+                Value::Array(items) if items.is_empty() || items.len() > 10 => {
+                    format!("a block has 1 to 10 steps, not {}", items.len())
+                }
+                Value::Array(items) => items
+                    .iter()
+                    .enumerate()
+                    .find_map(|(n, item)| {
+                        serde_json::from_value::<crate::control::ActionBlockStep>(item.clone())
+                            .err()
+                            .map(|error| format!("step {} is not a valid step ({error})", n + 1))
+                    })
+                    .unwrap_or_else(|| "the steps are not valid".into()),
+                _ => "steps must be an array of step objects".into(),
+            };
+            return serde_json::from_value(steps).map(Update::Block).map_err(|_| {
+                invalid(format!(
+                    "Action block rejected: {detail}. Each step is an object with one key, for example \
+                     {{\"click\":{{\"target\":{{\"point\":{{\"x\":0.5,\"y\":0.4}}}}}}}}, \
+                     {{\"type_text\":{{\"text\":\"Plan\"}}}}, {{\"press_key\":{{\"chord\":[\"Return\"]}}}}, \
+                     {{\"drag\":{{\"from\":{{\"point\":{{\"x\":0.3,\"y\":0.5}}}},\"to\":{{\"point\":{{\"x\":0.6,\"y\":0.5}}}}}}}}, \
+                     {{\"wait\":{{\"ms\":300}}}} or {{\"element\":{{\"number\":4,\"action\":\"press\"}}}}. Fix that step and send the block again."
+                ))
+            });
         }
         "annotate" => {
             let shapes = match args.get("shapes") {

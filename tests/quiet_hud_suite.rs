@@ -709,3 +709,57 @@ async fn a_new_request_after_a_finished_task_is_marked_as_new() {
     let last = raw.iter().rev().find(|t| t.contains("open the weather")).unwrap();
     assert!(last.starts_with(NEW_TASK_MARK), "{raw:?}");
 }
+
+/// Local patch: the end-of-task check runs behind the answer. Dive looks
+/// ready while it runs, a new request starts a new task (it does not join
+/// the finished one), and a check that acts shows as running again.
+#[tokio::test]
+async fn the_task_check_runs_behind_the_answer() {
+    use fountaindive::models::NEW_TASK_MARK;
+    let is_check = |io: &Harness| {
+        io.brain_inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|input| matches!(input, BrainInput::Text(text) if text.starts_with("[task check")))
+    };
+    // A new request while the check runs.
+    let rec = Recorder::listening(false);
+    let control = typed_turn(&rec).await;
+    let io = &rec.io;
+    tool_call(io, &control).await;
+    until_inputs(io, 4).await;
+    say(io, "Done.");
+    finish(io);
+    until("the task check", || is_check(io)).await;
+    until("the idle look", || {
+        matches!(last_pill(&rec), Some(PillState::Listening | PillState::Ready | PillState::CantHear(_)))
+    })
+    .await;
+    control.command("now open the weather".into()).await.unwrap();
+    until("the new request", || {
+        io.raw_texts.lock().unwrap().iter().any(|t| t.contains("open the weather"))
+    })
+    .await;
+    let raw = io.raw_texts.lock().unwrap().clone();
+    let last = raw.iter().rev().find(|t| t.contains("open the weather")).unwrap();
+    assert!(last.starts_with(NEW_TASK_MARK), "{raw:?}");
+    control.stop().await.unwrap();
+
+    // A check that acts shows as running.
+    let rec = Recorder::listening(false);
+    let control = typed_turn(&rec).await;
+    let io = &rec.io;
+    tool_call(io, &control).await;
+    until_inputs(io, 4).await;
+    say(io, "Done.");
+    finish(io);
+    until("the task check", || is_check(io)).await;
+    until("the idle look", || {
+        matches!(last_pill(&rec), Some(PillState::Listening | PillState::Ready | PillState::CantHear(_)))
+    })
+    .await;
+    tool_call(io, &control).await;
+    until("the running look", || matches!(last_pill(&rec), Some(PillState::Running))).await;
+    control.stop().await.unwrap();
+}

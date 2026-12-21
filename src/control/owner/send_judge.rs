@@ -137,7 +137,10 @@ async fn ask(
     if let Some(provider) = crate::models::openrouter_provider("latency") {
         body["provider"] = provider;
     }
-    let reply = reqwest::Client::new()
+    // Local patch: one client for every check, so its connection stays open
+    // between checks instead of a new TLS handshake each time.
+    static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(reqwest::Client::new);
+    let reply = CLIENT
         .post("https://openrouter.ai/api/v1/chat/completions")
         .bearer_auth(key)
         .json(&body)

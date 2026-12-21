@@ -251,6 +251,24 @@ pub(super) fn local_command(text: &str) -> bool {
 }
 
 fn shell(text: &str) -> bool {
+    shell_destroys(text, true)
+}
+
+/// Local patch: a run_shell or AppleScript step needs review for everything
+/// but its removals, which the caller has shown lose nothing (see
+/// overwrite::removes_only_new_paths).
+pub(super) fn review_beyond_removal(update: &Update) -> bool {
+    match update {
+        Update::SemanticAction { intent, target, .. }
+            if intent.eq_ignore_ascii_case("run_shell") =>
+        {
+            shell_destroys(target, false) || destructive(target)
+        }
+        _ => requires_review(update),
+    }
+}
+
+fn shell_destroys(text: &str, removal: bool) -> bool {
     // Local patch: only commands that destroy data (files, disks, databases).
     let lower = text.to_ascii_lowercase();
     lower.contains("drop database")
@@ -263,11 +281,11 @@ fn shell(text: &str) -> bool {
         || lower
             .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
             .any(|word| {
-                matches!(
-                    word,
-                    "rm" | "rmdir" | "shred" | "unlink" | "mkfs" | "dd" | "wipefs" | "diskpart"
-                        | "remove-item"
-                )
+                (removal && matches!(word, "rm" | "unlink"))
+                    || matches!(
+                        word,
+                        "rmdir" | "shred" | "mkfs" | "dd" | "wipefs" | "diskpart" | "remove-item"
+                    )
             })
 }
 

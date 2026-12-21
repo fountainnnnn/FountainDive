@@ -2401,6 +2401,10 @@ async fn chat_finishes_one_executed_action_and_replays_the_real_result() {
                         | "scroll"
                         // Local patch: element steps can finish a request too.
                         | "element"
+                        // Local patch: and scripts, launches and blocks that
+                        // Dive itself confirms.
+                        | "semantic_action"
+                        | "action_block"
                 );
                 assert_eq!(
                     schema["properties"]["finish_on_success"]["type"] == "boolean",
@@ -2635,6 +2639,39 @@ async fn only_the_requested_success_kind_can_finish_a_single_action() {
             }),
             true,
         ),
+        // Local patch: a script finishes the task only when it exited
+        // successfully and printed nothing the model would need to read.
+        (
+            "semantic_action",
+            json!({"intent":"run_shell","target":"true","expected_effect":"done","finish_on_success":true,"closing":"Done."}),
+            verified(Verdict::Confirmed { reason: String::new() }),
+            true,
+        ),
+        (
+            "semantic_action",
+            json!({"intent":"run_shell","target":"ls","expected_effect":"listed","finish_on_success":true,"closing":"Done."}),
+            verified(Verdict::Confirmed { reason: "a.txt".into() }),
+            false,
+        ),
+        (
+            "semantic_action",
+            json!({"intent":"run_shell","target":"false","expected_effect":"done","finish_on_success":true,"closing":"Done."}),
+            ResultMsg::Failed("exit 1".into()),
+            false,
+        ),
+        (
+            "semantic_action",
+            json!({"intent":"read_url","target":"https://example.com","expected_effect":"read","finish_on_success":true,"closing":"Done."}),
+            verified(Verdict::Confirmed { reason: String::new() }),
+            false,
+        ),
+        // A launch without the app seen in front goes back to the model.
+        (
+            "semantic_action",
+            json!({"intent":"launch_app","target":"Chess","expected_effect":"open","finish_on_success":true,"closing":"Done."}),
+            verified(Verdict::Confirmed { reason: "changed".into() }),
+            false,
+        ),
     ] {
         let expected = match &result {
             ResultMsg::Block(_) => {
@@ -2646,6 +2683,7 @@ async fn only_the_requested_success_kind_can_finish_a_single_action() {
             })),
             _ => None,
         };
+        let closing = args.get("closing").is_some();
         let listener = bind().await;
         let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
         let server = tokio::spawn(async move {
@@ -2672,8 +2710,12 @@ async fn only_the_requested_success_kind_can_finish_a_single_action() {
             vec![BrainInput::Text("go".into()), feedback("t", result)],
         )
         .await;
-        assert_eq!(events.len(), if finish { 2 } else { 3 }, "{name}");
+        assert_eq!(events.len(), if finish { 2 + usize::from(closing) } else { 3 }, "{name}");
         assert_eq!(events.last(), Some(&BrainEvent::Finished));
+        // Local patch: a finished step's closing words are its reply.
+        if finish && closing {
+            assert_eq!(events[events.len() - 2], BrainEvent::TextDelta("Done.".into()));
+        }
         server.await.unwrap();
     }
 }

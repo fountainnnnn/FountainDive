@@ -246,6 +246,19 @@ impl SafetyAdmission {
         }
     }
 
+    fn removes_only_new_paths(&self, update: &Update) -> bool {
+        let Update::SemanticAction { intent, target, .. } = update else {
+            return false;
+        };
+        if !intent.eq_ignore_ascii_case("run_shell") {
+            return false;
+        }
+        let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+            return false;
+        };
+        crate::control::overwrite::removes_only_new_paths(target, self.task_since, &home)
+    }
+
     pub async fn decide(
         &self,
         update: &Update,
@@ -295,7 +308,18 @@ impl SafetyAdmission {
         // as a click (Send, Delete...) needs the same confirmation.
         let extra = strokes_touch_gated_control(update, work).await
             || self.overwrites_existing_data(update);
-        let review = gate::requires_review(update) || extra;
+        // Local patch: removing only what this task made (or what is not
+        // there) loses nothing, so that alone does not ask; every other
+        // reason to ask still applies.
+        let harmless_removal = self.removes_only_new_paths(update);
+        let review = if harmless_removal {
+            gate::review_beyond_removal(update)
+                || extra
+                || matches!(update, Update::SemanticAction { expected_effect, .. }
+                    if gate::destructive(expected_effect))
+        } else {
+            gate::requires_review(update) || extra
+        };
         let floor = if mode == ExecutionMode::StepConfirm
             || auth
             || (self.media_turn && acts_beyond_looking(update))
@@ -350,6 +374,11 @@ impl SafetyAdmission {
         };
         if floor {
             tracing::warn!(%kind, "confirmation: mandatory rule");
+        }
+        // Local patch: the risk check would only see the word rm again.
+        if !floor && harmless_removal {
+            tracing::debug!("removal of paths made in this task: no confirmation");
+            return Ok(AdmissionDecision::Allow);
         }
         if !floor {
             // A coordinate proposal can need visual context. Never give the

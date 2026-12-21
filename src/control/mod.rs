@@ -367,6 +367,22 @@ pub enum ResultMsg {
     },
 }
 
+/// Local patch: whether the app in front is the app asked for by name or
+/// path ("Chess", "/Applications/Chess.app", "Keynote" for "Keynote Creator
+/// Studio"), ignoring case.
+pub fn same_app(front: &str, asked: &str) -> bool {
+    let norm = |name: &str| {
+        let name = name.trim().trim_end_matches('/');
+        let name = name.rsplit('/').next().unwrap_or(name);
+        name.trim_end_matches(".app").trim().to_lowercase()
+    };
+    let (front, asked) = (norm(front), norm(asked));
+    if front.chars().count() < 3 || asked.chars().count() < 3 {
+        return !front.is_empty() && front == asked;
+    }
+    front == asked || front.starts_with(&asked) || asked.starts_with(&front)
+}
+
 /// Local patch: what the screen did after a desktop action, measured on the
 /// settled capture that travels with the tool result.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

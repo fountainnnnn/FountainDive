@@ -125,6 +125,10 @@ pub(in crate::models) trait Codec: Clone + Send + Sync + 'static {
     fn answers(&self, items: Vec<Value>) -> Vec<Value> {
         items
     }
+    /// Local patch: the model's own words, recorded without a model turn.
+    fn assistant_text(&self, text: &str) -> Value {
+        serde_json::json!({"role": "assistant", "content": text})
+    }
     fn merge_user(&self, _last: &Value, _next: &mut Value) -> Result<bool, ModelError> {
         Ok(false)
     }
@@ -247,7 +251,56 @@ pub(super) fn append_user(codec: &impl Codec, turn: &mut Vec<Value>, text: &str)
 enum AfterTools {
     Pending,
     Respond(Vec<Value>),
-    Finished,
+    /// The step ended the turn; the model's closing words, if it gave any.
+    Finished(Option<String>),
+}
+
+/// Local patch: whether Dive itself confirmed that a step marked
+/// finish_on_success did what it was for, so its closing words can stand
+/// without another model turn: a script that exited successfully and printed
+/// nothing, the launched app in front afterwards, a focused window, or every
+/// step of a block done. Anything else goes back to the model.
+fn verified_finish(
+    call: &Call,
+    result: &ResultMsg,
+    effect: Option<&crate::control::ActionEffect>,
+) -> bool {
+    let Ok(args) = call.args() else {
+        return false;
+    };
+    match call.name.as_str() {
+        "semantic_action" => {
+            let ResultMsg::Verified(Evidence {
+                verdict: Verdict::Confirmed { reason },
+                ..
+            }) = result
+            else {
+                return false;
+            };
+            let intent = args["intent"].as_str().unwrap_or_default().to_ascii_lowercase();
+            let target = args["target"].as_str().unwrap_or_default();
+            match intent.as_str() {
+                "run_shell" | "applescript" => reason.trim().is_empty(),
+                "launch_app" => effect
+                    .and_then(|effect| effect.front_app.as_deref())
+                    .is_some_and(|front| crate::control::same_app(front, target)),
+                "focus_window" => true,
+                _ => false,
+            }
+        }
+        "action_block" => {
+            let planned = args["steps"].as_array().map_or(0, Vec::len);
+            matches!(result, ResultMsg::Block(crate::control::BlockOutcome::Completed { completed_steps })
+                if planned > 0 && *completed_steps == planned)
+        }
+        _ => false,
+    }
+}
+
+fn closing_words(call: &Call) -> Option<String> {
+    let args = call.args().ok()?;
+    let text = args.get("closing")?.as_str()?.trim();
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 impl Transcript {
@@ -331,7 +384,11 @@ impl Transcript {
                             ..
                         })
                     )
-            );
+            )
+            || (self.pending.len() == 1
+                && self.finish_rule == FinishOnSuccess::OnVerified
+                && verified_finish(next, result, effect));
+        let closing = finish.then(|| closing_words(next)).flatten();
         let answer = codec.answer(next, &result.wire_payload_with(effect));
         if self.results.len() + 1 < self.pending.len() {
             self.results.push(answer);
@@ -343,12 +400,18 @@ impl Transcript {
         let answers = codec.answers(answers);
         if finish {
             self.messages.extend(answers);
+            if let Some(text) = &closing {
+                self.messages.push(codec.assistant_text(text));
+            }
             self.pending.clear();
             self.results.clear();
             self.finish_rule = FinishOnSuccess::Never;
             self.merged = None;
             self.completed = self.messages.len();
-            return Ok(AfterTools::Finished);
+            if let Some(text) = &closing {
+                tracing::debug!(chars = text.chars().count(), "step confirmed: closing words stand, no further turn");
+            }
+            return Ok(AfterTools::Finished(closing));
         }
         Ok(AfterTools::Respond(answers))
     }
@@ -974,10 +1037,15 @@ impl<C: Codec> Brain for Client<C> {
                             }
                             answers
                         }
-                        AfterTools::Finished => {
+                        AfterTools::Finished(closing) => {
                             screen = None;
                             after_finish = true;
-                            history.epoch.stage(&item, "");
+                            // Local patch: the model's closing words, given with
+                            // the step, are its reply.
+                            if let Some(text) = &closing {
+                                events.emit(BrainEvent::TextDelta(text.clone())).await?;
+                            }
+                            history.epoch.stage(&item, closing.as_deref().unwrap_or(""));
                             history.epoch.commit_staged();
                             let spoken = std::mem::take(&mut history.interjections);
                             if spoken.is_empty() {

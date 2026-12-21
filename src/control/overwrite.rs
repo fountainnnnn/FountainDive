@@ -501,6 +501,131 @@ pub(super) fn shell_overwrites(command: &str, since: Option<SystemTime>, home: &
     None
 }
 
+/// Local patch: true when every `rm` or `unlink` in the command removes only
+/// paths that do not exist or were made since the task began (a folder only
+/// when everything in it was too), so removing them loses none of the user's
+/// data. Anything the text does not pin down (variables other than HOME,
+/// globs, an `rm` run by another command, a mention of rm that is not a
+/// command, options other than -f -r -R -d -v) makes it false, and the
+/// removal asks as before.
+pub(super) fn removes_only_new_paths(command: &str, since: Option<SystemTime>, home: &Path) -> bool {
+    let command = &without_heredocs(command);
+    if command.contains("$'") {
+        return false;
+    }
+    let mentioned = command
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .filter(|word| matches!(*word, "rm" | "unlink"))
+        .count();
+    let mut handled = 0;
+    // Set once an earlier command could have moved the user's data to a path
+    // this check sees as new or missing (`mv old new; rm new`), or changed
+    // what a later path means (`HOME=..`); a removal after that asks.
+    let mut tainted = false;
+    let mut cwd: Option<PathBuf> = Some(home.to_path_buf());
+    let tokens = tokens(command);
+    for simple in tokens.split(|t| *t == Token::Sep) {
+        let words: Vec<(&str, bool)> = simple
+            .iter()
+            .filter_map(|t| match t {
+                Token::Word { text, plain } => Some((text.as_str(), *plain)),
+                _ => None,
+            })
+            .collect();
+        let mut rest = words.as_slice();
+        while let Some(((head, _), tail)) = rest.split_first() {
+            if head.contains('=') && !head.starts_with('-') {
+                tainted = true;
+                rest = tail;
+            } else if matches!(*head, "if" | "then" | "else" | "elif" | "fi" | "do" | "done" | "!" | "{" | "}") {
+                rest = tail;
+            } else {
+                break;
+            }
+        }
+        let Some(((head, _), args)) = rest.split_first() else { continue };
+        let name = head.rsplit('/').next().unwrap_or(head);
+        match name {
+            "cd" => {
+                cwd = match args.first() {
+                    None => Some(home.to_path_buf()),
+                    Some((text, _)) if text.starts_with('-') => None,
+                    Some((text, plain)) => resolve(text, *plain, cwd.as_deref(), home),
+                };
+            }
+            "rm" | "unlink" => {
+                if tainted {
+                    return false;
+                }
+                handled += 1;
+                let mut options = name == "rm";
+                let mut any = false;
+                for (text, plain) in args {
+                    if options && *text == "--" {
+                        options = false;
+                    } else if options && text.starts_with('-') && text.len() > 1 {
+                        if !text.chars().skip(1).all(|c| matches!(c, 'f' | 'r' | 'R' | 'd' | 'v')) {
+                            return false;
+                        }
+                    } else {
+                        let Some(path) = resolve(text, *plain, cwd.as_deref(), home) else {
+                            return false;
+                        };
+                        if !made_in_task(&path, since) {
+                            return false;
+                        }
+                        any = true;
+                    }
+                }
+                if !any {
+                    return false;
+                }
+            }
+            "mkdir" | "echo" | "ls" | "true" | "test" | "[" => {}
+            _ => tainted = true,
+        }
+    }
+    handled > 0 && handled == mentioned
+}
+
+/// Nothing there, or made since the task began (for a folder, everything in
+/// it too). Links are judged as themselves: removing one leaves its target.
+fn made_in_task(path: &Path, since: Option<SystemTime>) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        // Nothing there, unless the parent itself cannot be read.
+        return path.parent().is_some_and(|parent| std::fs::metadata(parent).is_ok());
+    };
+    let Some(since) = since else { return false };
+    let new = |meta: &std::fs::Metadata| meta.created().is_ok_and(|created| created >= since);
+    if !new(&meta) {
+        return false;
+    }
+    if !meta.is_dir() {
+        return true;
+    }
+    let mut stack = vec![path.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { return false };
+        for entry in entries {
+            seen += 1;
+            if seen > 2_000 {
+                return false;
+            }
+            let Ok(entry) = entry else { return false };
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { return false };
+            if !new(&meta) {
+                return false;
+            }
+            if meta.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,6 +656,42 @@ mod tests {
         std::fs::write(dir.join("Desktop/empty.txt"), "").unwrap();
         std::fs::write(dir.join("Desktop/sub/report.txt"), "older copy").unwrap();
         Dir(dir)
+    }
+
+    // Local patch: removing what does not exist, or what this task made,
+    // loses nothing; anything else, or anything unclear, still asks.
+    #[test]
+    fn removing_only_paths_made_in_the_task_loses_nothing() {
+        let dir = home();
+        let h = &dir.0;
+        let later = Some(SystemTime::now() + std::time::Duration::from_secs(3600));
+        assert!(removes_only_new_paths("rm -f ~/Desktop/nothing-here.txt", later, h));
+        assert!(removes_only_new_paths("mkdir -p ~/Desktop/x && rm -f \"$HOME/Desktop/none.fileloc\"; ls", later, h));
+        assert!(!removes_only_new_paths("rm -f ~/Desktop/report.txt", later, h));
+        assert!(!removes_only_new_paths("rm -rf ~/Desktop/sub", later, h));
+        assert!(!removes_only_new_paths("rm -f ~/Desktop/empty.txt", later, h));
+        let earlier = Some(SystemTime::now() - std::time::Duration::from_secs(60));
+        assert!(removes_only_new_paths("rm -rf ~/Desktop/sub", earlier, h));
+        assert!(removes_only_new_paths("cd ~/Desktop && rm report.txt", earlier, h));
+        assert!(!removes_only_new_paths("rm -rf ~/Desktop/sub", None, h));
+        for command in [
+            "rm -f $FILE",
+            "FILE=~/Desktop/x; rm -f \"$FILE\"",
+            "rm -f ~/Desktop/*.txt",
+            "find ~/Desktop -name x | xargs rm",
+            "find ~/Desktop -name x -exec rm {} +",
+            "rm -i ~/Desktop/nothing-here",
+            "echo rm",
+            "rm -f ~/Desktop/nothing-here; rm ~/Desktop/report.txt",
+            "rm",
+            "sh -c 'rm ~/Desktop/report.txt'",
+            "rm -f ~other/file",
+            "mv ~/Desktop/report.txt ~/Desktop/nothing-here; rm -f ~/Desktop/nothing-here",
+            "HOME=/tmp; rm -f ~/Desktop/nothing-here",
+            "cd -; rm -f nothing-here",
+        ] {
+            assert!(!removes_only_new_paths(command, later, h), "{command}");
+        }
     }
 
     fn asks(command: &str, home: &Path) -> bool {

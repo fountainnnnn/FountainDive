@@ -166,6 +166,9 @@ pub(super) struct Owner {
     /// Local patch: this turn was started by speech that may not have been
     /// for Dive, and the model has not acted on it.
     pub(super) filler_turn: bool,
+    /// Local patch: the end-of-task check runs behind an answer already
+    /// shown: Dive looks and acts ready, and the check shows only if it acts.
+    pub(super) quiet_check: bool,
     /// Local patch: a task paused mid-way, to be continued on resume.
     suspended: Option<session::Suspension>,
     /// Local patch: why the next pause happens; `Some(None)` ends the task.
@@ -380,6 +383,7 @@ impl Owner {
             interjected: false,
             owed: Vec::new(),
             filler_turn: false,
+            quiet_check: false,
             suspended: None,
             pause_why: None,
             resumed_from: None,
@@ -493,8 +497,16 @@ impl Owner {
             let feedback_wakeup = self.dialogue.as_ref().and_then(Dialogue::feedback_wakeup);
             let draining_audio = self.finish_if_idle().await;
             self.pace_capture_stream();
-            if state != self.status.state {
-                state = self.status.state;
+            // Local patch: a check running behind a shown answer is ready
+            // as far as anyone watching can tell.
+            let shown = match self.status.state {
+                Running if self.quiet_check => {
+                    if self.speech.is_some() { Listening } else { Ready }
+                }
+                state => state,
+            };
+            if state != shown {
+                state = shown;
                 let _ = self.events.send(SessionEvent::State(state));
                 self.refresh_local_panel();
             }
@@ -509,7 +521,7 @@ impl Owner {
             let can_request = self.job.is_none();
             let has_work = self.has_work();
             let listening = self.status.state == Listening
-                || (self.status.state == Running && self.filler_turn);
+                || (self.status.state == Running && (self.filler_turn || self.quiet_check));
             let feeding = self.job.is_none()
                 && matches!(self.status.state, Running)
                 && self.models.capabilities.brain_video
@@ -1226,7 +1238,7 @@ impl Owner {
     /// on speech that may not have been for Dive and has not acted yet.
     pub(super) fn looks_idle(&self) -> bool {
         matches!(self.status.state, Ready | Listening)
-            || (self.status.state == Running && self.filler_turn)
+            || (self.status.state == Running && (self.filler_turn || self.quiet_check))
     }
 
     /// Local patch: "Listening" only when it is true: a microphone stream
@@ -1259,7 +1271,7 @@ impl Owner {
     /// Local patch: draw the listening look again only when it changed.
     pub(super) async fn refresh_look(&mut self) {
         let listening = self.status.state == Listening
-            || (self.status.state == Running && self.filler_turn);
+            || (self.status.state == Running && (self.filler_turn || self.quiet_check));
         if !listening {
             return;
         }
@@ -1278,7 +1290,7 @@ impl Owner {
             Listening => self.listening_look(),
             // Local patch: a turn on unsure speech keeps the idle look until
             // the model acts; then it shows as running.
-            Running if self.filler_turn => match self.speech {
+            Running if self.filler_turn || self.quiet_check => match self.speech {
                 Some(_) => self.listening_look(),
                 None => PillState::Ready,
             },
@@ -2028,6 +2040,16 @@ impl Owner {
                 // was sent.
                 let judged = settle::judged_by_screen(&update);
                 let forward = settle::brings_app_forward(&update);
+                // Local patch: an app launch is confirmed when that app is in
+                // front afterwards, like a script by its exit status.
+                let launched = match &update {
+                    Update::SemanticAction { intent, target, .. }
+                        if intent.eq_ignore_ascii_case("launch_app") =>
+                    {
+                        Some(target.clone())
+                    }
+                    _ => None,
+                };
                 if let Some(before) = before.as_ref().filter(|_| !instant && !defer) {
                     let expect = settle::expect(&update);
                     let fresh = !settle_limit.is_zero()
@@ -2117,13 +2139,16 @@ impl Owner {
                                 frame.active_window.as_ref().and_then(|w| w.app.clone())
                             };
                             let front = app(after);
+                            let launch_confirmed = launched.as_deref().is_some_and(|asked| {
+                                front.as_deref().is_some_and(|front| super::same_app(front, asked))
+                            });
                             work.effect = Some(settle::StepEffect {
                                 changed: made_progress,
                                 still_changing: settled.is_some_and(|s| s.still_changing),
                                 front_app: (forward || front != app(&before))
                                     .then_some(front)
                                     .flatten(),
-                                judged,
+                                judged: judged && !launch_confirmed,
                             });
                         }
                     }

@@ -8074,3 +8074,27 @@ async fn a_multi_line_paste_with_another_reason_to_ask_still_asks_in_an_editor()
         control.stop().await.unwrap();
     }
 }
+
+/// Local patch: removing a path that is not there loses nothing and goes
+/// ahead; removing the user's existing file still asks.
+#[tokio::test]
+async fn removing_only_absent_paths_needs_no_confirmation() {
+    let dir = std::env::temp_dir().join(format!("fd-remove-suite-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let kept = dir.join("kept.txt");
+    std::fs::write(&kept, "the user's notes").unwrap();
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    review(&control, semantic("run_shell", &format!("rm -f '{}'", kept.display()))).await;
+    control.stop().await.unwrap();
+    assert!(kept.exists());
+    let io = Arc::new(Harness::default());
+    let control = start_responsive(&io).await;
+    let absent = dir.join("absent.fileloc");
+    submit(&control, semantic("run_shell", &format!("rm -f '{}'; echo done", absent.display())))
+        .await
+        .unwrap();
+    assert_ne!(control.status().await.unwrap().state, SessionState::Reviewing);
+    assert!(kept.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

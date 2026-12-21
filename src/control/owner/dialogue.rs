@@ -973,7 +973,10 @@ over; never check, redo or continue them, even if their results are no longer on
 the result, not the route: if you finished it in another app because the named app \
 could not do it (and you say so), or within near-enough precision, that counts as done. If later words \
 replaced the earlier request or moved on to something else, only the later words count: never go back to \
-finish what the user dropped. If anything is missing or wrong, \
+finish what the user dropped. Compare the result with each specific thing the request names (the kind of \
+item, the place, the time, the format, how many): a result about something nearby does not count (for \
+example reviews when prices were asked for, or this month when this week was). An answer to a request to \
+search, look up or go online must come from a page read in this task. If anything is missing or wrong, \
 fix it now with your tools. If it is all done and your last message to the user already gave the \
 result, reply only: [skip]. If it did not (it was a status, or [skip] to something overheard), \
 reply now with Done or the answer in one or two short sentences.";
@@ -1513,11 +1516,10 @@ impl Owner {
         // A turn started by speech that may not have been for Dive, and not
         // yet acted on, is cheap to abandon: a clear request replaces it at
         // once instead of waiting behind it.
-        let replace_filler = self.filler_turn
+        let replace_filler = ((self.filler_turn && !self.command_acted && self.task_steps == 0)
+            || self.quiet_check)
             && matches!(trust, Trust::Addressed | Trust::Likely)
-            && self.status.state == Running
-            && !self.command_acted
-            && self.task_steps == 0;
+            && self.status.state == Running;
         if replace_filler {
             tracing::warn!("A clear request replaces a turn started by unsure speech");
         } else if self.can_interject() {
@@ -1898,7 +1900,9 @@ impl Owner {
         // Local patch: only while a task runs. Words after a pause may be a
         // new request; joining them to the paused task's request made the
         // end-of-task check go back and redo the dropped task.
-        let mid_task = matches!(self.status.state, Running | Reviewing);
+        // Local patch: a check running behind a shown answer is not a task
+        // in progress: new words start a new task and cancel the check.
+        let mid_task = matches!(self.status.state, Running | Reviewing) && !self.quiet_check;
         let earlier = mid_task.then(|| self.objective.clone()).flatten();
         // Local patch: a new instruction after a pause or stop is the user
         // handing control back, so start it instead of rejecting it.
@@ -2479,6 +2483,9 @@ something else, the paused task is dropped: do only what they ask and never go b
                     self.owed.clear();
                     self.resumed_from = None;
                     let was_quiet = std::mem::take(&mut self.filler_turn);
+                    // Local patch: the check behind the answer found something
+                    // to do: it shows as running from here.
+                    let was_quiet_check = std::mem::take(&mut self.quiet_check);
                     if was_quiet && let Some((_, task)) = &self.objective {
                         let line = format!("user: {task}");
                         self.remember_exchange(line);
@@ -2493,7 +2500,7 @@ something else, the paused task is dropped: do only what they ask and never go b
                     }
                     // An action makes any reply on show out of date.
                     let dismissed = self.dismiss_reply();
-                    if was_quiet || status.is_some() || dismissed {
+                    if was_quiet || was_quiet_check || status.is_some() || dismissed {
                         let _ = self.present().await;
                     }
                     self.task_steps += 1;
@@ -2711,6 +2718,8 @@ something else, the paused task is dropped: do only what they ask and never go b
                 self.start_playback();
             }
             BrainEvent::Finished => {
+                // Local patch: any check that ran behind the answer is over.
+                self.quiet_check = false;
                 // Local patch: the user said more after the model's last
                 // request went out. The model answers those words next, in a
                 // new turn of the same conversation; the task is not over.
@@ -2797,6 +2806,10 @@ something else, the paused task is dropped: do only what they ask and never go b
                     };
                     let brain = self.dialogue.as_mut().unwrap();
                     brain.enqueue(BrainInput::Text(check), observation.as_ref(), revision);
+                    // Local patch: the answer is already shown; the check runs
+                    // behind it and shows only if it finds something to do.
+                    self.quiet_check = true;
+                    let _ = self.present().await;
                     return;
                 }
                 // Local patch: an overheard turn the model left alone is the

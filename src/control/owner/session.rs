@@ -336,6 +336,7 @@ never start over or redo steps that are already done.",
         self.media_turn = false;
         self.filler_turn = false;
         self.checking = false;
+        self.quiet_check = false;
         self.queued_speech.clear();
         self.status.generation_id += 1;
     }
