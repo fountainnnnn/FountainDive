@@ -24,6 +24,22 @@ fn context() -> Ctx {
     }
 }
 
+// Local patch: a local recognizer whose model is a Whisper (so short
+// transcripts are checked against its confidence).
+async fn local_whisper() -> (Arc<dyn Speech>, TcpListener) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let profile = ProfileConfig {
+        adapter: "openai-stt".into(),
+        model: Some("whisper-1".into()),
+        endpoint: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
+        api_key_env: None,
+        thinking: None,
+        reasoning_effort: None,
+        cache: None,
+    };
+    (speech::build(&profile, None).unwrap(), listener)
+}
+
 async fn local_base() -> (Arc<dyn Speech>, TcpListener) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let profile = ProfileConfig {
@@ -725,6 +741,17 @@ fn fake_recognizer(
     delay: Duration,
     answer: fn(&[i16]) -> String,
 ) -> Arc<std::sync::Mutex<Recognizer>> {
+    fake_whisper_with_confidence(listener, delay, answer, None)
+}
+
+// Local patch: as `fake_recognizer`, and a verbose_json request is answered
+// with one segment whose average log-probability is `confidence(clip)`.
+fn fake_whisper_with_confidence(
+    listener: TcpListener,
+    delay: Duration,
+    answer: fn(&[i16]) -> String,
+    confidence: Option<fn(&[i16]) -> f64>,
+) -> Arc<std::sync::Mutex<Recognizer>> {
     let log = Arc::new(std::sync::Mutex::new(Recognizer::default()));
     let record = log.clone();
     tokio::spawn(async move {
@@ -777,7 +804,18 @@ fn fake_recognizer(
                 if hung_up {
                     return;
                 }
-                let json = serde_json::json!({ "text": answer(&clip) }).to_string();
+                let verbose = body[..at]
+                    .windows(12)
+                    .any(|w| w == b"verbose_json");
+                let text = answer(&clip);
+                let json = match confidence {
+                    Some(confidence) if verbose => serde_json::json!({
+                        "text": text,
+                        "segments": [{"text": text, "avg_logprob": confidence(&clip), "no_speech_prob": 1e-9}],
+                    }),
+                    _ => serde_json::json!({ "text": text }),
+                }
+                .to_string();
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
                     json.len()
@@ -790,7 +828,12 @@ fn fake_recognizer(
 }
 
 fn fake_whisper(listener: TcpListener, delay: Duration) -> Arc<std::sync::Mutex<Recognizer>> {
-    fake_recognizer(listener, delay, |clip| format!("n={}", clip.len()))
+    fake_recognizer(listener, delay, heard_as)
+}
+
+// What `fake_whisper` answers: a sentence naming the clip's length.
+fn heard_as(clip: &[i16]) -> String {
+    format!("open the clip of {} samples please", clip.len())
 }
 
 fn quick_turns() -> fountaindive::control::ControlConfig {
@@ -825,7 +868,7 @@ async fn a_command_makes_one_early_request_and_its_answer_is_final_at_the_pause(
     let Some(SpeechEvent::Partial(text)) = events.try_next().await.unwrap() else {
         panic!("the early answer is not shown as it arrives");
     };
-    assert!(text.starts_with("n="));
+    assert!(text.starts_with("open the clip of"));
     let confirmed = Instant::now();
     mic.unbounded_send(ambient().repeat(25)).unwrap();
     assert_eq!(
@@ -843,7 +886,7 @@ async fn a_command_makes_one_early_request_and_its_answer_is_final_at_the_pause(
     let heard = &heard.lock().unwrap().heard;
     assert_eq!(heard.len(), 1, "{heard:?}");
     assert!(!heard[0].aborted);
-    assert_eq!(text, format!("n={}", heard[0].samples));
+    assert_eq!(text, heard_as(&vec![0; heard[0].samples]));
 }
 
 // Local patch: speech resuming after a long pause cancels the request in
@@ -908,7 +951,7 @@ async fn resumed_speech_cancels_the_early_request_and_the_longer_clip_is_final()
     assert_eq!(heard.len(), 2, "{heard:?}");
     assert!(heard[0].aborted && !heard[1].aborted, "{heard:?}");
     assert!(heard[1].samples > heard[0].samples);
-    assert_eq!(text, format!("n={}", heard[1].samples));
+    assert_eq!(text, heard_as(&vec![0; heard[1].samples]));
 }
 
 #[tokio::test]
@@ -947,10 +990,11 @@ async fn microphone_eof_does_not_promote_a_speculative_command() {
 
 // Local patch: transcript-stability endpointing with a stand-in recognizer.
 // "Music" here never lets the level fall back far enough for an acoustic
-// pause: 100 ms at 1,000 RMS, then 100 ms at 2,200 RMS, over and over.
+// pause: 100 ms at 1,000 RMS, then 100 ms at 1,700 RMS, over and over (its
+// beats hold a turn open but stay under the voiced level).
 fn music(seconds: usize) -> Vec<i16> {
     (0..seconds * 5)
-        .flat_map(|_| [tone(1000.0, 5), tone(2200.0, 5)])
+        .flat_map(|_| [tone(1000.0, 5), tone(1700.0, 5)])
         .flatten()
         .collect()
 }
@@ -1131,12 +1175,206 @@ async fn music_guesses_that_change_from_pass_to_pass_are_never_committed() {
 #[tokio::test]
 async fn the_same_music_guess_turn_after_turn_is_never_committed() {
     let (stt, listener) = local_base().await;
-    // Whisper giving music the same short answer every time; no turn opens
-    // after idle room, so none of them is a voice starting.
+    // Whisper giving music the same short answer every time, from a server
+    // that reports no confidence; no turn opens after idle room. The first
+    // answer cannot be told from speech without that confidence (a Whisper
+    // server drops it, see the knock test); every repeat is dropped.
     fake_recognizer(listener, Duration::from_millis(20), |_| "Thank you.".into());
     let events = listen(stt.as_ref(), music(30), &quick_turns()).await;
+    assert!(finals(&events).len() <= 1, "{events:?}");
+    assert_no_partial_left_hanging(&events);
+}
+
+// Local patch: follow-up from a live test. Two passes agreed on the first
+// half of a sentence while its second half was still being spoken ("Create a
+// text file on my desktop." / "that says good morning.", and "called
+// hello.txt" lost between them). Agreement counts only once speech-level
+// sound has stopped, and nothing falls between turns.
+#[tokio::test]
+async fn passes_that_agree_while_words_are_still_arriving_do_not_commit() {
+    let (stt, listener) = local_base().await;
+    // The recognizer lags: through the second half of the sentence it still
+    // answers with the first half, as Whisper did live.
+    fake_recognizer(listener, Duration::from_millis(20), |clip| {
+        match words_in(clip) {
+            0 => "",
+            1..3 => "Create a",
+            3..5 => "Create a text file on my desktop.",
+            _ => "Create a text file on my desktop called hello.txt that says good morning.",
+        }
+        .into()
+    });
+    // The recognizer lags by the last second of the sentence: two passes
+    // agree on its first half while the rest is still being spoken.
+    let audio = [music(6), voice(2), voice(1), music(6)].concat();
+    let events = listen(stt.as_ref(), audio, &quick_turns()).await;
+    let finals = finals(&events);
+    assert_eq!(finals.len(), 1, "{events:?}");
+    assert_eq!(
+        finals[0].1,
+        "Create a text file on my desktop called hello.txt that says good morning."
+    );
+    assert_no_partial_left_hanging(&events);
+}
+
+// Local patch: Whisper's "Thank you." for a knock in a humming room. A short
+// transcript is checked against Whisper's own confidence (low for its
+// guesses at noise, measured on room-microphone clips) and dropped; the
+// same words are then remembered as background.
+fn loud_blocks(clip: &[i16]) -> usize {
+    clip.chunks(BLOCK)
+        .filter(|b| b.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / b.len() as f64 > 2500.0f64.powi(2))
+        .count()
+}
+
+#[tokio::test]
+async fn a_short_guess_whisper_doubts_is_dropped_but_spoken_words_are_not() {
+    let hum = |seconds: usize| tone(400.0, seconds * 50);
+    let knock = || [tone(4000.0, 2), tone(400.0, 98)].concat();
+    let doubt: fn(&[i16]) -> f64 = |clip| if loud_blocks(clip) >= 8 { -0.16 } else { -0.73 };
+    let whisper = |stt_listener| {
+        fake_whisper_with_confidence(stt_listener, Duration::from_millis(20), |_| "Thank you.".into(), Some(doubt))
+    };
+    let (stt, listener) = local_whisper().await;
+    whisper(listener);
+    let audio = [hum(2), knock(), knock(), knock(), knock(), knock(), hum(2)].concat();
+    let events = listen(stt.as_ref(), audio, &quick_turns()).await;
     assert!(finals(&events).is_empty(), "{events:?}");
     assert_no_partial_left_hanging(&events);
+
+    let (stt, listener) = local_whisper().await;
+    whisper(listener);
+    // About 0.6 s of voice: "Thank you" said near the laptop.
+    let thanks = [tone(3000.0, 12), tone(400.0, 4), tone(3000.0, 14)].concat();
+    let audio = [hum(2), thanks, hum(3)].concat();
+    let events = listen(stt.as_ref(), audio, &quick_turns()).await;
+    let finals = finals(&events);
+    assert_eq!(finals.len(), 1, "{events:?}");
+    assert_eq!(finals[0].1, "Thank you.");
+}
+
+// Local patch: measurement on generated clips against the local whisper.cpp
+// server. Point FOUNTAINDIVE_SPEECH_CLIPS at a folder of 16 kHz mono WAVs:
+// bed_*.wav (silence, hum, pink noise, music-like tones; no speech) and
+// mix_<bed>_<Words_of_the_command>.wav (`say -o` rendered over the beds).
+// Each is played in real time followed by 2 s of its own end; beds must give
+// no final and mixes their command.
+#[tokio::test]
+#[ignore = "needs the local whisper.cpp server and FOUNTAINDIVE_SPEECH_CLIPS"]
+async fn generated_beds_give_no_final_and_spoken_commands_still_commit() {
+    let Some(dir) = std::env::var_os("FOUNTAINDIVE_SPEECH_CLIPS") else {
+        eprintln!("skipped: FOUNTAINDIVE_SPEECH_CLIPS is not set");
+        return;
+    };
+    let read = |path: &std::path::Path| -> Vec<i16> {
+        let bytes = std::fs::read(path).unwrap();
+        let at = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
+        bytes[at..]
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect()
+    };
+    let profile = ProfileConfig {
+        adapter: "openai-stt".into(),
+        model: Some("whisper-1".into()),
+        endpoint: Some("http://127.0.0.1:8178/v1".into()),
+        api_key_env: None,
+        thinking: None,
+        reasoning_effort: None,
+        cache: None,
+    };
+    let stt = speech::build(&profile, None).unwrap();
+    let mut clips: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            let name = p.file_name().unwrap().to_string_lossy();
+            name.ends_with(".wav")
+                && ["bed_", "mix_", "roll_", "room_"].iter().any(|prefix| name.starts_with(prefix))
+        })
+        .collect();
+    clips.sort();
+    let mut wrong = Vec::new();
+    for path in clips {
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let audio = read(&path);
+        let tail = audio[audio.len().saturating_sub(2 * 16_000)..].to_vec();
+        let audio = [audio, tail].concat();
+        let until = Instant::now() + Duration::from_millis(audio.len() as u64 / 16 + 4_000);
+        let (mic, pcm) = unbounded();
+        let ctx = Ctx {
+            deadline: until + Duration::from_secs(30),
+            ..context()
+        };
+        let mut events = speech::open_controlled(stt.as_ref(), ctx, pcm.boxed(), &quick_turns());
+        let started = Instant::now();
+        let feeder = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(20));
+            for frame in audio.chunks(BLOCK) {
+                tick.tick().await;
+                if mic.unbounded_send(frame.to_vec()).is_err() {
+                    break;
+                }
+            }
+            std::future::pending::<()>().await;
+        });
+        let mut heard = Vec::new();
+        let mut at = Vec::new();
+        while let Ok(Some(event)) = tokio::time::timeout_at(until, events.try_next())
+            .await
+            .map(Result::unwrap)
+        {
+            if let SpeechEvent::Final(text) = event {
+                heard.push(text.trim().to_owned());
+                at.push(started.elapsed());
+            }
+        }
+        feeder.abort();
+        let plain = |text: &str| {
+            text.to_lowercase()
+                .chars()
+                .map(|c| if c.is_alphanumeric() || c == ' ' { c } else { ' ' })
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let ok = if let Some(rest) = name.strip_prefix("mix_") {
+            let command = rest.split_once('_').unwrap().1.replace('_', " ");
+            heard.len() == 1 && plain(&heard[0]) == plain(&command)
+        } else if let Some(rest) = name.strip_prefix("room_") {
+            // Real microphone audio (research/voice/mic-dump, stitched into
+            // episodes): room_<ms the command ends>_<its words>. One final
+            // must hold every word; how long after the speech it came is
+            // reported.
+            let (end, wanted) = rest.split_once('_').unwrap();
+            let end = Duration::from_millis(end.parse().unwrap());
+            let wanted: Vec<_> = wanted.split('_').map(str::to_owned).collect();
+            let whole = heard.iter().zip(&at).find(|(text, _)| {
+                let got = plain(text);
+                let got: Vec<_> = got.split(' ').collect();
+                wanted.iter().all(|w| got.contains(&w.as_str()))
+            });
+            match whole {
+                Some((_, when)) => {
+                    eprintln!("PICKUP {name}: {:?} after the command ended", when.saturating_sub(end));
+                    true
+                }
+                None => false,
+            }
+        } else if let Some(rest) = name.strip_prefix("roll_") {
+            // A sentence with a pause in it, in a room made noisy first: one
+            // final, holding every word.
+            heard.len() == 1 && plain(&heard[0]) == plain(&rest.replace('_', " "))
+        } else {
+            heard.is_empty()
+        };
+        eprintln!("CLIP {name}: {heard:?} {}", if ok { "ok" } else { "WRONG" });
+        if !ok {
+            wrong.push(name);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 // Local patch: offline replay of real room audio with music playing, from
