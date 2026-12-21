@@ -95,7 +95,7 @@ pub(super) enum Trust {
 const SAID_PROBABLY: &str =
     "[Said near the Mac without your name; it reads like an instruction to a computer assistant]";
 /// Local patch: people nearby have been talking to each other.
-const SAID_IN_CONVERSATION: &str = "[Said near the Mac without your name, during what sounds like a conversation between people; act only if it is plainly an instruction to you]";
+const SAID_IN_CONVERSATION: &str = "[Said near the Mac without your name, during what sounds like a conversation between people; act if it is plainly an instruction or question for a computer assistant, skip it if it continues their talk]";
 /// Local patch: how long not-for-Dive speech keeps the room "in
 /// conversation", and how long a task for the user keeps them "talking to
 /// Dive".
@@ -868,14 +868,13 @@ fn request_filter(
     const LIKELY_FROM: f64 = 0.5;
     Box::pin(async move {
         // Local patch: while people nearby talk to each other the bar rises:
-        // only speech that reads clearly as a request reaches the model.
-        let room = if in_room {
-            "people nearby have been talking to each other; recent speech was not said to the assistant"
-        } else {
-            "no conversation between people heard recently"
-        };
+        // only speech that reads clearly as a request reaches the model, and
+        // the model's label says it came during a conversation. The check
+        // itself judges the words alone: told about the conversation, it
+        // scored even plain commands ("Create a text file on my desktop…",
+        // 0.13) as part of it, so the room state stays out of its question.
         let drop_below = if in_room { LIKELY_FROM } else { DROP_BELOW };
-        let trust = match request_score(&text, &conversation, room).await {
+        let trust = match request_score(&text, &conversation).await {
             Some(p) if p < drop_below => Trust::NotForDive,
             Some(p) if p >= LIKELY_FROM => Trust::Likely,
             _ => Trust::Unsure,
@@ -907,7 +906,7 @@ fn filter_key() -> Option<&'static String> {
     .as_ref()
 }
 
-async fn request_score(text: &str, conversation: &str, room: &str) -> Option<f64> {
+async fn request_score(text: &str, conversation: &str) -> Option<f64> {
     let setting = std::env::var_os("FOUNTAINDIVE_REQUEST_FILTER");
     if setting.as_ref().is_some_and(|v| v == "off") {
         return None;
@@ -931,7 +930,7 @@ async fn request_score(text: &str, conversation: &str, room: &str) -> Option<f64
     let key = filter_key()?;
     let body = serde_json::json!({
         "model": "typesafe/jev-1.14",
-        "state": {"heard": text, "conversation": conversation, "room": room},
+        "state": {"heard": text, "conversation": conversation},
         "questions": {"request": {"type": "noul", "instructions":
             "heard is speech picked up by the microphone of a computer that has a voice assistant. \
              Answer whether the speaker said it to the assistant, as an instruction or question for \
@@ -941,7 +940,7 @@ async fn request_score(text: &str, conversation: &str, room: &str) -> Option<f64
              opinions, replies to someone else, sentence fragments, and audio from a video or song \
              are not, even when an assistant could act on them. conversation holds the latest \
              exchange between the user and the assistant, if any: a follow-up or correction to it is \
-             said to the assistant. room says whether people nearby have been talking to each other."}}
+             said to the assistant."}}
     });
     let started = std::time::Instant::now();
     let reply = reqwest::Client::new()
