@@ -6,6 +6,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{BrainEvent, Ctx, ModelError};
+// Local patch: limits and the intent name of freehand strokes.
+use crate::control::validation::{DRAW_STROKES, MAX_STROKE_POINTS, MAX_STROKES};
 use crate::{
     control::{Action, ActionBlock, ControlError, ControlValidation, Envelope, Update},
     desktop::{MouseButton, NormPoint, Rect},
@@ -218,7 +220,11 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
             "semantic_action",
             "Request a native action: focus_window, launch_app, open_url, clipboard_paste, or a fast shortcut that needs no screen: run_shell (target is a zsh command; returns its output), applescript (target is AppleScript for Mac apps such as Notes, Finder, Calendar, Safari; returns its result), read_url (target is a URL; returns the page as plain text), read_screen (target empty; returns every line of text on the main screen with its x,y position, exactly as written, in any language), watch_video (target is a video URL or file path, or empty for the video in the browser tab or player in front; optional from/to in seconds pick a part; returns the transcript with times, and stills from the video follow as images). Use click or key to minimize or close a window.",
             json!({
-                "intent":string,
+                // Local patch: intent is one name from a fixed list. Models
+                // wrote a description here instead ("Create folder on
+                // Desktop"), which failed and cost a step every time.
+                "intent":{"type":"string","enum":SEMANTIC_INTENTS,
+                    "description":"Exactly one of these names, never a description of the step."},
                 "target":{"type":"string","description":"Plain text such as a window title, application name, URL or paste content."},
                 "expected_effect":{"type":"string","description":"Describe the expected change for verification."},
                 // Local patch: optional part of the video for watch_video.
@@ -227,7 +233,67 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
             }),
             &["intent", "target", "expected_effect"],
         ),
+        // Local patch: freehand drawing. drag only makes one straight line
+        // per model step, so a circle took a dozen round trips.
+        function(
+            "draw_strokes",
+            "Draw by hand with the mouse in an app or web page, for drawing with its pen, brush, pencil or sketch tool (select that tool first). Each stroke presses the mouse button at its first point, moves through its points in order and releases at the last; give a whole figure in one call. Use enough points for curves (about 30 for a circle), at most 400 points in one call. Points are screen fractions. A stroke must move: to press one spot use click. Not for moving items or selecting text: use drag.",
+            json!({
+                "strokes":{"type":"array","minItems":1,"maxItems":MAX_STROKES,
+                    "description":"Strokes in drawing order; each is a list of 2 or more points.",
+                    "items":{"type":"array","minItems":2,"maxItems":MAX_STROKE_POINTS,"items":point}},
+                "expected_effect":{"type":"string","description":"What should appear."}
+            }),
+            &["strokes"],
+        ),
     ]
+}
+
+/// Local patch: the names semantic_action accepts.
+const SEMANTIC_INTENTS: [&str; 9] = [
+    "focus_window",
+    "launch_app",
+    "open_url",
+    "clipboard_paste",
+    "run_shell",
+    "applescript",
+    "read_url",
+    "read_screen",
+    "watch_video",
+];
+
+/// Local patch: when the model wrote a description instead of an intent
+/// name, the target usually shows what it meant: AppleScript, a web address
+/// or a shell command. None when the target does not say.
+fn intent_from_target(description: &str, target: &str) -> Option<&'static str> {
+    let target = target.trim();
+    let lower = target.to_ascii_lowercase();
+    if lower.starts_with("tell application") || lower.contains("\ntell application") {
+        return Some("applescript");
+    }
+    if url::Url::parse(target)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+    {
+        // A page is read when the step is about its text, else shown.
+        let reads = ["read", "fetch", "text", "look", "get ", "check", "find"]
+            .iter()
+            .any(|word| description.contains(word));
+        return Some(if reads { "read_url" } else { "open_url" });
+    }
+    let syntax = ["&&", "||", "|", ";", ">", "$(", "$HOME", "~/", "\n"]
+        .iter()
+        .any(|token| target.contains(token));
+    let program = target
+        .split_whitespace()
+        .next()
+        .filter(|_| target.contains(char::is_whitespace))
+        .is_some_and(|word| {
+            !word.contains('/')
+                && ["/bin", "/usr/bin", "/usr/sbin", "/sbin", "/opt/homebrew/bin", "/usr/local/bin"]
+                    .iter()
+                    .any(|dir| std::path::Path::new(dir).join(word).is_file())
+        });
+    (syntax || program).then_some("run_shell")
 }
 
 pub(in crate::models) fn allow_finish_on_success(tools: &mut [Value]) {
@@ -769,12 +835,18 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
             // read_screen, which needs none.
             let raw = args["intent"].as_str().unwrap_or_default().trim().to_ascii_lowercase();
             let words = raw.replace(['-', ' '], "_");
-            let intent = if raw.contains("watch") || words == "video" {
+            let target_text = args["target"].as_str().unwrap_or_default();
+            let intent = if SEMANTIC_INTENTS.contains(&words.as_str()) {
+                words.clone()
+            } else if raw.contains("watch") || words == "video" {
                 "watch_video".to_owned()
             } else if raw.contains("read") && raw.contains("screen") {
                 "read_screen".to_owned()
             } else if raw.contains("read") && raw.contains("url") {
                 "read_url".to_owned()
+            } else if let Some(intent) = intent_from_target(&raw, target_text) {
+                // Local patch: a description in place of the name.
+                intent.to_owned()
             } else if matches!(words.as_str(), "run_shell" | "shell" | "run_command" | "zsh" | "bash") {
                 "run_shell".to_owned()
             } else if words.contains("applescript") || words == "osascript" {
@@ -829,6 +901,43 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
             return Ok(Update::SemanticAction {
                 intent,
                 target,
+                expected_effect,
+            });
+        }
+        // Local patch: freehand strokes travel as a native step whose target
+        // is the stroke list, checked here, as [[[x,y],...],...] fractions.
+        "draw_strokes" => {
+            let strokes = args["strokes"]
+                .as_array()
+                .filter(|s| (1..=MAX_STROKES).contains(&s.len()))
+                .ok_or_else(|| invalid(format!("strokes must be a list of 1 to {MAX_STROKES} strokes")))?;
+            let mut all = Vec::with_capacity(strokes.len());
+            for (i, stroke) in strokes.iter().enumerate() {
+                let points = stroke
+                    .as_array()
+                    .filter(|p| (2..=MAX_STROKE_POINTS).contains(&p.len()))
+                    .ok_or_else(|| {
+                        invalid(format!("strokes[{i}] must be a list of 2 to {MAX_STROKE_POINTS} points"))
+                    })?;
+                let mut line = Vec::with_capacity(points.len());
+                for (j, p) in points.iter().enumerate() {
+                    let p = point(p, &format!("strokes[{i}][{j}]"))?;
+                    if !(0.0..=1.0).contains(&p.x) || !(0.0..=1.0).contains(&p.y) {
+                        return Err(invalid(format!("strokes[{i}][{j}] must be in [0,1]")));
+                    }
+                    line.push([p.x, p.y]);
+                }
+                all.push(line);
+            }
+            let expected_effect = args["expected_effect"]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .unwrap_or("The strokes are drawn")
+                .to_owned();
+            return Ok(Update::SemanticAction {
+                intent: DRAW_STROKES.to_owned(),
+                target: serde_json::to_string(&all).unwrap_or_default(),
                 expected_effect,
             });
         }
@@ -1054,6 +1163,74 @@ mod tests {
             ActionBlockStep::Element { number: 4, action: ElementVerb::Press, text: None }
         );
         assert!(declarations(super::super::MotorMode::Direct).iter().any(|t| t["name"] == "element"));
+    }
+
+    /// Local patch: a description written in place of the intent name is read
+    /// from the target's shape; exact names and app names are left alone.
+    #[test]
+    fn semantic_intent_descriptions_are_read_from_the_target() {
+        let intent = |intent: &str, target: &str| match update(
+            "semantic_action",
+            json!({"intent":intent,"target":target,"expected_effect":"done"}),
+        ) {
+            Ok(Update::SemanticAction { intent, .. }) => intent,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(intent("Create folder on Desktop", "mkdir -p \"$HOME/Desktop/x\""), "run_shell");
+        assert_eq!(intent("Check desktop files", "ls -la ~/Desktop | grep x"), "run_shell");
+        assert_eq!(intent("open image in Preview", "open -a Preview ~/Desktop/a.png"), "run_shell");
+        assert_eq!(
+            intent("Make a note", "tell application \"Notes\" to make new note"),
+            "applescript"
+        );
+        assert_eq!(intent("Open Wikipedia in browser", "https://en.wikipedia.org"), "open_url");
+        assert_eq!(
+            intent("look up the height on Wikipedia", "https://en.wikipedia.org/wiki/X"),
+            "read_url"
+        );
+        assert_eq!(intent("launch TextEdit app", "TextEdit"), "launch_app");
+        assert_eq!(intent("run_shell", "TextEdit"), "run_shell");
+        assert_eq!(intent("applescript", "https://example.com"), "applescript");
+        assert_eq!(intent("watch the video", "https://example.com/v.mp4"), "watch_video");
+        assert!(update(
+            "semantic_action",
+            json!({"intent":"Make it nicer","target":"Notes","expected_effect":"done"})
+        )
+        .is_ok_and(|u| matches!(u, Update::SemanticAction { intent, .. } if intent == "Make it nicer")));
+    }
+
+    /// Local patch: strokes become one native step with checked points.
+    #[test]
+    fn draw_strokes_checks_points_and_keeps_the_stroke_order() {
+        let ok = update(
+            "draw_strokes",
+            json!({"strokes":[[{"x":0.1,"y":0.2},{"x":0.3,"y":0.4}],[{"x":0.5,"y":0.5},{"x":0.6,"y":0.7},{"x":0.8,"y":0.9}]]}),
+        )
+        .unwrap();
+        let Update::SemanticAction { intent, target, expected_effect } = ok else {
+            panic!("{ok:?}")
+        };
+        assert_eq!(intent, "draw_strokes");
+        assert_eq!(target, "[[[0.1,0.2],[0.3,0.4]],[[0.5,0.5],[0.6,0.7],[0.8,0.9]]]");
+        assert!(!expected_effect.is_empty());
+        for bad in [
+            json!({"strokes":[]}),
+            json!({"strokes":[[{"x":0.1,"y":0.2}]]}),
+            json!({"strokes":[[{"x":0.1,"y":0.2},{"x":1.5,"y":0.2}]]}),
+            json!({"strokes":[[[0.1,0.2],[0.3,0.4]]]}),
+            json!({}),
+            // A stroke that does not move is a click.
+            json!({"strokes":[[{"x":0.5,"y":0.5},{"x":0.5,"y":0.5}]]}),
+        ] {
+            assert!(update("draw_strokes", bad.clone()).is_err(), "{bad}");
+        }
+        // Strokes are not an action_block step: a block cannot carry them past
+        // the checks a single step gets.
+        assert!(update(
+            "action_block",
+            json!({"steps":[{"draw_strokes":{"strokes":[[{"x":0.1,"y":0.2},{"x":0.3,"y":0.4}]]}}]})
+        )
+        .is_err());
     }
 
     #[test]

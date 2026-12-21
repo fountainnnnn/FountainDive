@@ -962,11 +962,15 @@ async fn request_score(text: &str, conversation: &str) -> Option<f64> {
 }
 
 /// Local patch: what the model is asked when it thinks a task is finished.
+// Local patch: a task whose last reply was a status or a [skip] to overheard
+// speech ended without telling the user anything; the check now asks for it.
 const TASK_CHECK: &str = "[task check, not from the user] This is the screen now. Is everything the \
 user asked for in this task fully and correctly done, including anything they added or corrected while \
 you worked? Judge the result, not the route: if you finished it in another app because the named app \
-could not do it, or within near-enough precision, that counts as done. If anything is missing or wrong, \
-fix it now with your tools. If it is all done, reply only: [skip]";
+could not do it (and you say so), or within near-enough precision, that counts as done. If anything is missing or wrong, \
+fix it now with your tools. If it is all done and your last message to the user already gave the \
+result, reply only: [skip]. If it did not (it was a status, or [skip] to something overheard), \
+reply now with Done or the answer in one or two short sentences.";
 const TASK_CHECK_ROUNDS: u8 = 2;
 const ESCALATE_AFTER_STEPS: u32 = 80;
 

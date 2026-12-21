@@ -312,6 +312,57 @@ impl Work {
         self.apply_now(frame.observation_id, primitive).await
     }
 
+    /// Local patch: freehand drawing. Each stroke presses the left button at
+    /// its first point, glides through the rest and releases at the last.
+    /// The button is let go again if a stroke stops part way.
+    async fn draw_strokes(
+        &mut self,
+        frame: &Observation,
+        target: &str,
+    ) -> Result<Receipt, ControlError> {
+        let strokes = super::validation::strokes(target)?;
+        // Each point is one glide of at most about 0.22 s, plus the holds at
+        // each press and release; a step that cannot finish before its
+        // deadline is refused before the button goes down.
+        let points: usize = strokes.iter().map(Vec::len).sum();
+        let needed = Duration::from_millis(230 * points as u64 + 250 * strokes.len() as u64);
+        if Instant::now() + needed > self.ctx.deadline {
+            return Err(ControlError::InvalidRequest(
+                "These strokes take longer than one step allows; draw them in several calls".into(),
+            ));
+        }
+        let started_at = Instant::now();
+        let button = MouseButton::Left;
+        let pause = |ms| async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            Ok::<_, ModelError>(())
+        };
+        for stroke in strokes {
+            let mut points = stroke.into_iter();
+            let Some(first) = points.next() else { continue };
+            self.apply(frame, Primitive::Move { point: first }).await?;
+            self.apply(frame, Primitive::Press { button }).await?;
+            let drawn = async {
+                // Apps such as Freeform ignore a drag that moves the instant
+                // the button goes down.
+                self.wait(pause(120)).await?;
+                for point in points {
+                    self.apply(frame, Primitive::Move { point }).await?;
+                }
+                self.wait(pause(80)).await
+            }
+            .await;
+            let released = self.apply(frame, Primitive::Release { button }).await;
+            drawn?;
+            released?;
+        }
+        Ok(Receipt {
+            observation_id: frame.observation_id,
+            started_at,
+            completed_at: Instant::now(),
+        })
+    }
+
     pub(super) async fn resolve(
         &self,
         update: &Update,
@@ -352,9 +403,10 @@ impl Work {
                         chord: self.desktop.paste_chord(),
                     },
                     "clipboard_paste" => ResolvedStep::Text(target.clone()),
-                    // Local patch: scripted shortcuts need no coordinates; the
-                    // executor runs them from the update itself.
-                    name if native::SCRIPT_INTENTS.contains(&name) => {
+                    // Local patch: scripted shortcuts and freehand strokes need
+                    // no located target; the executor runs them from the
+                    // update itself.
+                    name if native::SCRIPT_INTENTS.contains(&name) || name == "draw_strokes" => {
                         ResolvedStep::Wait(Duration::ZERO)
                     }
                     name if name == "click" || gate::destructive(name) => ResolvedStep::Click {
@@ -584,6 +636,7 @@ impl Work {
                         };
                         (receipt, None)
                     }
+                    "draw_strokes" => (self.draw_strokes(&before, &target).await?, None),
                     "watch_video" => {
                         // Local patch: watching changes nothing on screen. The
                         // run ends a little before the step deadline so its

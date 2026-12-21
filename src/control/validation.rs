@@ -9,6 +9,65 @@ use crate::{
 
 pub struct ControlValidation;
 
+/// Local patch: the native step that draws freehand strokes. Its target is
+/// the stroke list as JSON, `[[[x,y],...],...]` in screen fractions.
+pub const DRAW_STROKES: &str = "draw_strokes";
+/// Local patch: bounds on one draw_strokes step. Each point is one glide of
+/// at most about 0.22 s, so the point budget keeps a step well inside the
+/// step deadline.
+pub const MAX_STROKES: usize = 40;
+pub const MAX_STROKE_POINTS: usize = 200;
+pub const MAX_TOTAL_POINTS: usize = 400;
+/// Local patch: a stroke shorter than this (in screen fractions, along its
+/// path) is a press and release in one place: a click, not a drawing.
+pub const MIN_STROKE_TRAVEL: f64 = 0.01;
+
+/// Local patch: parse and check a draw_strokes target. Every stroke needs two
+/// or more distinct points and real travel; a stroke that does not move is a
+/// click and is refused with a message saying so.
+pub fn strokes(target: &str) -> Result<Vec<Vec<NormPoint>>, ControlError> {
+    let raw: Vec<Vec<[f64; 2]>> = serde_json::from_str(target).map_err(|_| {
+        ControlError::InvalidRequest("strokes must be a list of strokes of [x,y] points".into())
+    })?;
+    require(
+        (1..=MAX_STROKES).contains(&raw.len()),
+        "strokes must hold 1 to 40 strokes",
+    )?;
+    require(
+        raw.iter().map(Vec::len).sum::<usize>() <= MAX_TOTAL_POINTS,
+        "strokes may hold at most 400 points in one step; split the drawing into several calls",
+    )?;
+    let mut out = Vec::with_capacity(raw.len());
+    for (i, stroke) in raw.into_iter().enumerate() {
+        require(
+            (2..=MAX_STROKE_POINTS).contains(&stroke.len()),
+            "each stroke must hold 2 to 200 points",
+        )?;
+        let mut points: Vec<NormPoint> = Vec::with_capacity(stroke.len());
+        for [x, y] in stroke {
+            if !(x.is_finite() && y.is_finite() && (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)) {
+                return Err(ControlError::InvalidRequest(format!(
+                    "strokes[{i}] has a point outside [0,1]"
+                )));
+            }
+            if points.last().is_none_or(|p| p.x != x || p.y != y) {
+                points.push(NormPoint { x, y });
+            }
+        }
+        let travel: f64 = points
+            .windows(2)
+            .map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y))
+            .sum();
+        if points.len() < 2 || travel < MIN_STROKE_TRAVEL {
+            return Err(ControlError::InvalidRequest(format!(
+                "strokes[{i}] does not move: a press and release in one place is a click. Use the click tool for that, not draw_strokes"
+            )));
+        }
+        out.push(points);
+    }
+    Ok(out)
+}
+
 impl ControlValidation {
     pub fn model_timeout_secs(value: Option<u64>) -> Result<(), ControlError> {
         if let Some(seconds) = value {
@@ -63,7 +122,13 @@ impl ControlValidation {
                 require(
                     !expected_effect.trim().is_empty(),
                     "expected_effect must describe the expected change",
-                )
+                )?;
+                // Local patch: freehand strokes are checked wherever they
+                // come from (model, MCP, gateway), not only by the tool.
+                if intent.eq_ignore_ascii_case(DRAW_STROKES) {
+                    strokes(target)?;
+                }
+                Ok(())
             }
             Update::SceneDelta { changes, .. } => {
                 require(changes.len() <= 16, "Expected at most 16 shapes")?;

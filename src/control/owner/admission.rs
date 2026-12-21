@@ -12,6 +12,12 @@ use crate::models::{
 pub(super) fn uses_frame_coordinates(update: &Update) -> bool {
     match update {
         Update::SceneDelta { changes, .. } => !changes.is_empty(),
+        // Local patch: freehand strokes are points on the frame the model saw.
+        Update::SemanticAction { intent, .. }
+            if intent.eq_ignore_ascii_case(crate::control::validation::DRAW_STROKES) =>
+        {
+            true
+        }
         Update::SemanticAction { intent, target, .. }
             if intent.eq_ignore_ascii_case("click") || gate::destructive(intent) =>
         {
@@ -175,6 +181,42 @@ fn acts_beyond_looking(update: &Update) -> bool {
     }
 }
 
+/// Local patch: whether a freehand stroke presses or lets go on a control
+/// whose label needs confirmation when clicked, in the element list that went
+/// with the model's screenshot or in a live read of the window in front.
+async fn strokes_touch_gated_control(update: &Update, work: &mut Work) -> bool {
+    let ends = gate::stroke_ends(update);
+    if ends.is_empty() {
+        return false;
+    }
+    let Ok(frame) = work.before().await else {
+        return false;
+    };
+    let limits = crate::desktop::elements::ElementLimits {
+        budget: Duration::from_millis(120),
+        ..Default::default()
+    };
+    let live = tokio::time::timeout(Duration::from_millis(400), work.desktop.element_table(limits))
+        .await
+        .ok()
+        .flatten();
+    let tables: Vec<_> = crate::desktop::elements::for_frame(&frame.frame)
+        .into_iter()
+        .chain(live.map(std::sync::Arc::new))
+        .collect();
+    ends.iter()
+        .flat_map(|(press, release)| std::iter::once(*press).chain(*release))
+        .filter_map(|point| point.to_pixel(frame.bounds).ok())
+        .any(|(x, y)| {
+            tables.iter().any(|table| {
+                table
+                    .elements
+                    .iter()
+                    .any(|e| e.frame.contains(x, y) && gate::destructive(&e.label))
+            })
+        })
+}
+
 impl SafetyAdmission {
     pub async fn decide(
         &self,
@@ -220,6 +262,10 @@ impl SafetyAdmission {
                     .into(),
             ));
         }
+        // Local patch: a freehand stroke presses and releases the button. A
+        // press or release on a control whose label would need confirmation
+        // as a click (Send, Delete...) needs the same confirmation.
+        let review = gate::requires_review(update) || strokes_touch_gated_control(update, work).await;
         let floor = if mode == ExecutionMode::StepConfirm
             || auth
             || (self.media_turn && acts_beyond_looking(update))
@@ -234,7 +280,7 @@ impl SafetyAdmission {
             // Local patch: judge from the screen whether this sends a message
             // or submits a form, in any app or website. Other reasons to ask
             // (a destructive command, emptying the Trash) still apply.
-            let other = gate::requires_review(update) && !gate::presses_return(update);
+            let other = review && !gate::presses_return(update);
             let frame = work.capture(work.capture_request.clone()).await?.frame;
             other
                 || super::send_judge::sends_or_submits(
@@ -244,7 +290,7 @@ impl SafetyAdmission {
                     !self.overheard,
                 )
                 .await
-        } else if gate::requires_review(update) {
+        } else if review {
             // Local patch: without the judge nothing tells a prompt to an AI
             // assistant from a message, so overheard turns always ask here.
             self.overheard
@@ -269,14 +315,16 @@ impl SafetyAdmission {
             // A coordinate proposal can need visual context. Never give the
             // decider the client's or conversation's cached pixels. A separate
             // risk capture must not replace the caller's geometry binding.
+            // Local patch: freehand strokes are clicks at points too.
             let frame = if self.visual_context
-                && matches!(
+                && (matches!(
                     update,
                     Update::Ready(Action::Click {
                         target: Target::Point(_),
                         ..
                     })
-                ) {
+                ) || !gate::stroke_ends(update).is_empty())
+            {
                 let request = work.capture_request.clone();
                 Some(if work.last.is_some() {
                     work.capture_raw(request, None).await?.frame

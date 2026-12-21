@@ -2436,6 +2436,115 @@ async fn grounded_direct_actions_keep_normalized_coordinates_and_button_details(
     assert_eq!(io.applied.lock().unwrap().len(), 4);
 }
 
+/// Local patch: freehand strokes press at the first point, move through the
+/// rest and release at the last, once per stroke.
+#[tokio::test]
+async fn drawn_strokes_press_move_and_release_once_per_stroke() {
+    let io = Arc::new(Harness::default());
+    let control = start_responsive(&io).await;
+    let pt = |x, y| NormPoint { x, y };
+    submit(
+        &control,
+        Update::SemanticAction {
+            intent: "draw_strokes".into(),
+            target: "[[[0.1,0.2],[0.2,0.3],[0.3,0.2]],[[0.5,0.5],[0.6,0.6]]]".into(),
+            expected_effect: "Two strokes appear".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let button = MouseButton::Left;
+    let applied: Vec<_> = io.applied.lock().unwrap().iter().map(|(_, p)| p.clone()).collect();
+    assert_eq!(
+        applied,
+        [
+            Primitive::Move { point: pt(0.1, 0.2) },
+            Primitive::Press { button },
+            Primitive::Move { point: pt(0.2, 0.3) },
+            Primitive::Move { point: pt(0.3, 0.2) },
+            Primitive::Release { button },
+            Primitive::Move { point: pt(0.5, 0.5) },
+            Primitive::Press { button },
+            Primitive::Move { point: pt(0.6, 0.6) },
+            Primitive::Release { button },
+        ]
+    );
+}
+
+/// Local patch: a stroke that does not move is a click and is refused with a
+/// message saying to use click; so are out-of-range points and oversize
+/// stroke lists. Nothing reaches the desktop.
+#[tokio::test]
+async fn strokes_that_do_not_move_or_break_the_bounds_are_refused() {
+    let io = Arc::new(Harness::default());
+    let control = start_responsive(&io).await;
+    let many_strokes = format!("[{}]", vec!["[[0.1,0.1],[0.3,0.3]]"; 41].join(","));
+    let long_stroke = format!(
+        "[[{}]]",
+        (0..201).map(|i| format!("[{},0.5]", f64::from(i) / 400.0)).collect::<Vec<_>>().join(",")
+    );
+    let too_many_points = format!(
+        "[{}]",
+        vec![format!("[{}]", (0..150).map(|i| format!("[{},0.5]", f64::from(i) / 300.0)).collect::<Vec<_>>().join(",")); 3]
+            .join(",")
+    );
+    for (target, hint) in [
+        ("[[[0.5,0.5],[0.5,0.5]]]", "click"),
+        ("[[[0.5,0.5],[0.5,0.5],[0.5,0.5]]]", "click"),
+        ("[[[0.5,0.5],[0.502,0.501]]]", "click"),
+        ("[[[0.1,0.1],[0.4,0.4]],[[0.6,0.6]]]", "2 to 200"),
+        ("[[[0.1,0.1],[1.2,0.4]]]", "[0,1]"),
+        ("[[[0.1,0.1],[-0.1,0.4]]]", "[0,1]"),
+        ("[]", "1 to 40"),
+        (many_strokes.as_str(), "1 to 40"),
+        (long_stroke.as_str(), "2 to 200"),
+        (too_many_points.as_str(), "400"),
+        ("not json", "list of strokes"),
+    ] {
+        match submit(&control, semantic("draw_strokes", target)).await {
+            Err(ControlError::InvalidRequest(reason)) => {
+                assert!(reason.contains(hint), "{target}: {reason}")
+            }
+            other => panic!("{target}: {other:?}"),
+        }
+    }
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+/// Local patch: a stroke that presses or lets go on a control whose label
+/// needs confirmation as a click (here "Send") asks first, like that click;
+/// the same stroke on an ordinary control does not.
+#[tokio::test]
+async fn a_stroke_that_starts_or_ends_on_a_send_button_asks_first() {
+    use fountaindive::desktop::{Rect, elements::{Element, ElementActions}};
+    let button = |label: &str| Element {
+        number: 1,
+        handle: 7,
+        role: "button".into(),
+        label: label.into(),
+        // The harness screen is 640x480 at (-20, 10): (0.5625, 0.4271) is (340, 215).
+        frame: Rect { x: 300, y: 200, width: 80, height: 30 },
+        actions: ElementActions { press: true, ..Default::default() },
+        ..Default::default()
+    };
+    let starts = "[[[0.5625,0.4271],[0.8,0.8],[0.9,0.9]]]";
+    let ends = "[[[0.1,0.9],[0.3,0.7],[0.5625,0.4271]]]";
+    for target in [starts, ends] {
+        let io = Arc::new(Harness::default());
+        let control = io.start().await;
+        *io.elements.lock().unwrap() = vec![button("Send")];
+        review(&control, semantic("draw_strokes", target)).await;
+        assert!(io.applied.lock().unwrap().is_empty(), "{target}");
+        control.stop().await.unwrap();
+    }
+    let io = Arc::new(Harness::default());
+    let control = start_responsive(&io).await;
+    *io.elements.lock().unwrap() = vec![button("Pen")];
+    submit(&control, semantic("draw_strokes", starts)).await.unwrap();
+    assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
+    assert!(!io.applied.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn fragments_do_not_inject_and_cancellation_and_stop_invalidate_the_generation() {
     let io = Arc::new(Harness::default());
@@ -7709,6 +7818,8 @@ async fn every_desktop_input_is_refused_in_a_sign_in_dialog_on_overheard_speech(
         ),
         semantic("run_shell", "osascript -e 'tell application \"System Events\" to keystroke return'"),
         semantic("applescript", "tell application \"System Events\" to keystroke return"),
+        // Local patch: freehand strokes press the button like a click.
+        semantic("draw_strokes", "[[[0.2,0.5],[0.4,0.6],[0.6,0.5]]]"),
     ];
     for (n, update) in updates.into_iter().enumerate() {
         let (recorder, control) = overheard_turn_at_sign_in(n % 2 == 1).await;
@@ -7735,6 +7846,8 @@ async fn every_desktop_step_asks_in_a_turn_started_by_a_possible_wake_during_med
         Update::Block(
             ActionBlock::new(vec![ActionBlockStep::PressKey { chord: vec!["Tab".into()] }]).unwrap(),
         ),
+        // Local patch: freehand strokes act on the desktop too.
+        semantic("draw_strokes", "[[[0.2,0.5],[0.4,0.6],[0.6,0.5]]]"),
     ];
     for step in steps {
         let (recorder, control) = wake_listener_with(ControlConfig {

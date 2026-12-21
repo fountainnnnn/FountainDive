@@ -157,7 +157,10 @@ pub(super) fn expect(update: &Update) -> Expect {
                 "run_shell" | "read_url" | "read_screen" | "watch_video" => Expect::Once,
                 "clipboard_paste" => Expect::Quick,
                 name if native::SCRIPT_INTENTS.contains(&name) => Expect::Visible,
-                "launch_app" | "focus_window" | "open_url" | "click" => Expect::Visible,
+                // Local patch: freehand strokes change the canvas.
+                "launch_app" | "focus_window" | "open_url" | "click" | "draw_strokes" => {
+                    Expect::Visible
+                }
                 name if gate::destructive(name) => Expect::Visible,
                 _ => Expect::Once,
             }

@@ -16,7 +16,7 @@ If you hit something that is not here, open an issue with the output of `fountai
 
 - **It works in steps.** FountainDive looks at the screen at every step, about 1.5 s per decision with the default model, and sends several actions at once. It does not watch a live video stream. Skydive works from live video with OpenAI's own models and is faster per action.
 - **The more careful model is slower.** `google/gemini-3.8-flash` was the most accurate in screening but takes about three times as long per step. It also timed out on two of eight unseen tasks.
-- **Long drawing tasks are slow.** Drawing a house from shapes in Freeform took 18 minutes and 433 actions. Freeform has no freehand pen, so a freehand drawing needed a different app (Excalidraw).
+- **Long drawing tasks are slow when built from shapes.** Drawing a house from shapes in Freeform took 18 minutes and 433 actions. Freehand drawing in an app with a pen, brush or sketch tool (Preview's markup, web sketch pads) is one step per figure with `draw_strokes`, but the figure is only as neat as the points the model plans: circles come out slightly lumpy. Freeform has no freehand pen.
 - **Element lists need accessibility.** Canvas apps, games and some Catalyst or Electron apps expose few or no controls, so the model falls back to coordinates there. The realtime (video) brains get no element list.
 - **Weak spots seen in testing.** One research task hit a site that blocks automated reading and needed a workaround.
 

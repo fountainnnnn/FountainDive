@@ -36,6 +36,10 @@ With Accessibility allowed, each screenshot the model gets comes with a numbered
 - Every verb that can click or activate an element (`press`, `double_click`, `right_click`, `focus`) is gated exactly like a click on a control with that label: "Send", "Delete" and the like ask first, including inside an `action_block`, and the send check judges them like clicks. Text from `set_value` is judged like typed text, so a newline in it asks like pressing Return.
 - `FOUNTAINDIVE_ELEMENTS=off` turns the lists off, for comparing runs.
 
+## Freehand drawing
+
+For freehand drawing the model has `draw_strokes`: it selects the app's pen, brush or sketch tool, then sends the whole figure as strokes of screen points. Each stroke presses the left button at its first point, glides through the rest and releases at the last; the button is let go if a stroke is stopped part way. Each stroke is a click for every check: the send check is told each press and release point; a stroke that presses or lets go on a control whose label would ask as a click (Send, Delete), in the element list that went with the screenshot or in a fresh read, asks the same; password, sign-in and permission dialogs and the media-wake rule hold it back; exact repeats are caught. A stroke that does not move (fewer than two distinct points, or under 1% of the screen of travel) is refused with a pointer to `click`. One step holds at most 40 strokes, 200 points per stroke and 400 in all, within the screen, and is refused before the button goes down if it could not finish before the step deadline. Strokes are not an `action_block` step.
+
 ## Verified on Apple Silicon
 
 Tested on bare-metal Apple M4 (`macOS 27.3`, 4K `3840x2160` 2x Retina, `1920x1080` pt):

@@ -1,5 +1,7 @@
 //! Destructive proposals are held before any desktop input or native launch.
 use super::*;
+// Local patch: the intent name of freehand strokes.
+use super::validation::DRAW_STROKES;
 
 impl ControlConfig {
     /// Apply a more restrictive override before handing the configuration to
@@ -351,7 +353,11 @@ pub(super) fn clicks(update: &Update) -> bool {
         Update::Ready(Action::Click { .. }) => true,
         // Local patch: pressing an element is a click for every check.
         Update::Ready(Action::Element { action, .. }) => action.clicks(),
-        Update::SemanticAction { intent, .. } => intent.eq_ignore_ascii_case("click"),
+        // Local patch: each freehand stroke presses and releases the button,
+        // so it is a click for every check, the send check included.
+        Update::SemanticAction { intent, .. } => {
+            intent.eq_ignore_ascii_case("click") || intent.eq_ignore_ascii_case(DRAW_STROKES)
+        }
         Update::Block(block) => block
             .steps()
             .iter()
@@ -390,6 +396,25 @@ pub(super) fn describe(update: &Update) -> String {
         }
         Update::Ready(Action::Click { target: t, count, .. }) => {
             format!("{} {}", if *count > 1 { "double-click" } else { "click" }, target(t))
+        }
+        // Local patch: freehand strokes, told as the presses and releases
+        // they are.
+        Update::SemanticAction { intent, .. } if intent.eq_ignore_ascii_case(DRAW_STROKES) => {
+            let at = |p: NormPoint| format!("x={:.2}, y={:.2}", p.x, p.y);
+            let ends = stroke_ends(update);
+            let shown: Vec<_> = ends
+                .iter()
+                .take(10)
+                .map(|(press, release)| match release {
+                    Some(release) => format!("press at {} and release at {}", at(*press), at(*release)),
+                    None => format!("press and release at {}", at(*press)),
+                })
+                .collect();
+            format!(
+                "draw {} stroke(s) with the mouse button held, each a press and a release (fractions of the screen width and height): {}",
+                ends.len(),
+                shown.join("; ")
+            )
         }
         Update::SemanticAction { intent, target: t, .. } => format!("{intent} {t}"),
         // Local patch: the element's own role and label, e.g. press the
@@ -471,6 +496,25 @@ pub(super) fn newline_in_editor(update: &Update, observation: &Observation) -> b
             && !["chatgpt", "claude", "codex", "gemini"].iter().any(|ai| title.contains(ai))
             && SENDING_PAGES.iter().any(|name| title.contains(name)));
     !sends
+}
+
+/// Local patch: where each freehand stroke presses the button and, when
+/// elsewhere, where it lets go. Empty for anything else or invalid strokes.
+pub(super) fn stroke_ends(update: &Update) -> Vec<(NormPoint, Option<NormPoint>)> {
+    let Update::SemanticAction { intent, target, .. } = update else {
+        return Vec::new();
+    };
+    if !intent.eq_ignore_ascii_case(DRAW_STROKES) {
+        return Vec::new();
+    }
+    super::validation::strokes(target)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|stroke| {
+            let (first, last) = (*stroke.first()?, *stroke.last()?);
+            Some((first, (last != first).then_some(last)))
+        })
+        .collect()
 }
 
 pub(super) fn single_backspace(update: &Update) -> bool {
@@ -587,6 +631,10 @@ pub(super) fn summary(update: &Update) -> String {
         Update::SemanticAction {
             expected_effect, ..
         } if destructive(expected_effect) => expected_effect.clone(),
+        // Local patch: not the raw stroke list.
+        Update::SemanticAction { intent, .. } if intent.eq_ignore_ascii_case(DRAW_STROKES) => {
+            format!("Draw {} stroke(s)", stroke_ends(update).len())
+        }
         Update::SemanticAction { intent, target, .. } => format!("{intent} {target}"),
         _ => crate::ui_copy::STATUS_REVIEWING.to_owned(),
     };
@@ -786,6 +834,29 @@ pub(super) fn recheck(before: &Observation, after: &Observation) -> Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Local patch: freehand strokes are clicks for every check, the send
+    /// check sees each press and release point, and a repeat is caught.
+    #[test]
+    fn strokes_are_clicks_and_the_send_check_sees_their_press_points() {
+        let draw = Update::SemanticAction {
+            intent: DRAW_STROKES.into(),
+            target: "[[[0.1,0.2],[0.3,0.4],[0.1,0.2]],[[0.5,0.5],[0.7,0.6]]]".into(),
+            expected_effect: "drawn".into(),
+        };
+        assert!(clicks(&draw));
+        assert!(acts_on_desktop(&draw));
+        let told = describe(&draw);
+        assert!(told.contains("press and release at x=0.10, y=0.20"), "{told}");
+        assert!(told.contains("press at x=0.50, y=0.50 and release at x=0.70, y=0.60"), "{told}");
+        assert_eq!(stroke_ends(&draw).len(), 2);
+        let mut guard = RepeatGuard::default();
+        assert!(!guard.blocks(&draw));
+        guard.record(false);
+        assert!(!guard.blocks(&draw));
+        guard.record(false);
+        assert!(guard.blocks(&draw));
+    }
 
     #[test]
     fn return_in_whatsapp_asks_even_with_invisible_marks_in_the_app_name() {
