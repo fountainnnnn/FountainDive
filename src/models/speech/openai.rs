@@ -81,6 +81,20 @@ const ROLL_SETTLE: usize = RATE * 7 / 10;
 // sound per word (music under a command counts as voice and rejected it).
 const LOGPROB_FLOOR: f64 = -0.6;
 const SHORT_WORDS: usize = 4;
+// A short transcript skips the confidence re-check when the background is
+// under QUIET_ROOM (RMS) and the clip's loudest 20 ms is QUIET_VOICE times
+// that. Every clip Whisper guessed words for in the room-microphone dump had
+// a background of 212 or more (352 of 352), so that room keeps the check; in
+// a silent room, generated knocks and shuffles peaked at 9x the background
+// or less and spoken commands at 25x or more.
+const QUIET_ROOM: f32 = 200.0;
+const QUIET_VOICE: f32 = 12.0;
+// A live turn whose sound near its loudest (within SPEECH_DROP) stopped this
+// long beyond the pause it needs is over, even while the room's own bumps
+// keep restarting that pause (they held turns open until the 10 s bound).
+// 0.7 s split a generated sentence whose soft words stay ~10 dB under its
+// loudest; rolling such turns instead made noisy-room commands ~1 s later.
+const STALL: usize = RATE * 2;
 // A rolling turn that did not open after idle room and ends on the words of
 // a final sent this recently is the room heard the same way again.
 const ECHO_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
@@ -120,6 +134,9 @@ pub(super) struct Transcriber {
     // Local patch: short transcripts the server's own confidence rejected
     // (see `SHORT_WORDS`); the listener remembers them as background.
     doubted: Arc<std::sync::Mutex<Vec<String>>>,
+    // Local patch: the background level the capture side last measured (f32
+    // bits); below QUIET_ROOM the confidence re-check is skipped.
+    room: Arc<std::sync::atomic::AtomicU32>,
     // Local patch: FOUNTAINDIVE_DUMP_AUDIO=<dir> keeps every clip sent.
     dump: Option<Arc<std::path::Path>>,
 }
@@ -154,6 +171,8 @@ impl Transcriber {
             // Local patch: Whisper models (local or hosted) answer in one piece.
             streaming: Arc::new(AtomicBool::new(!model.contains("whisper"))),
             doubted: Arc::default(),
+            // Unknown (a file, not the microphone): never counts as quiet.
+            room: Arc::new(std::sync::atomic::AtomicU32::new(f32::INFINITY.to_bits())),
             model,
             dump: std::env::var_os("FOUNTAINDIVE_DUMP_AUDIO")
                 .filter(|dir| !dir.is_empty())
@@ -240,7 +259,14 @@ impl Transcriber {
                     // if Whisper's own confidence in it is low. The text
                     // kept is the plain one, unchanged.
                     let short = (1..=SHORT_WORDS).contains(&words(&final_text).len());
+                    // A voice close to the microphone in a quiet room skips
+                    // the check (only a knock or a click could be guessed at
+                    // there, and those stay far quieter than a voice).
+                    let room = f32::from_bits(self.room.load(Ordering::Relaxed));
+                    let peak = pcm.chunks(BLOCK).map(|b| block_level(b).0).fold(0.0, f32::max);
+                    let clear = room < QUIET_ROOM && peak >= QUIET_VOICE * room.max(MIN_FLOOR);
                     if short
+                        && !clear
                         && self.model.contains("whisper")
                         && record["segments"].is_null()
                         && let Ok(mut checked) = send(false, true).await
@@ -537,19 +563,27 @@ struct SpeechLevel {
     floor: Option<f32>,
     candidate: usize,
     end: usize,
+    // As `candidate`/`end`, for blocks within SPEECH_DROP of the peak alone
+    // (a quiet voice need not clear SPEECH_OVER_NOISE); see STALL.
+    near: usize,
+    near_end: usize,
 }
 
 impl SpeechLevel {
     fn block(&mut self, level: f32, noise: f32, at: usize) {
         self.peak = self.peak.max(level);
         let floor = self.floor.unwrap_or(noise);
-        if level * SPEECH_DROP >= self.peak && level >= SPEECH_OVER_NOISE * floor {
-            self.candidate = at;
+        if level * SPEECH_DROP >= self.peak {
+            self.near = at;
+            if level >= SPEECH_OVER_NOISE * floor {
+                self.candidate = at;
+            }
         }
     }
 
     fn confirm(&mut self) {
         self.end = self.candidate;
+        self.near_end = self.near;
     }
 
     fn reset(&mut self) {
@@ -677,6 +711,7 @@ fn segments(
     mut pcm: Input<Pcm>,
     policy: Option<super::CapturePolicy>,
     mut close: Option<tokio::sync::mpsc::UnboundedReceiver<Close>>,
+    room_level: Option<Arc<std::sync::atomic::AtomicU32>>,
 ) -> Output<Segment> {
     output(ctx, move |events| async move {
         let mut gate = VoiceGate::new();
@@ -764,6 +799,10 @@ fn segments(
             }
             let (level, padding) = block_level(&block);
             room.clock += block.len();
+            if let Some(shared) = &room_level {
+                let background = if gate.in_speech { gate.noise() } else { gate.floor };
+                shared.store(background.to_bits(), Ordering::Relaxed);
+            }
             if !gate.in_speech {
                 let pending = gate.pending_samples;
                 if !gate.starts(&block, level) {
@@ -829,7 +868,15 @@ fn segments(
             // counted toward the pause; a run in progress (perhaps the next
             // word) neither completes a pause nor starts an upload.
             let paused = gate.quiet.saturating_sub(held);
-            let pause = paused >= silence && check.is_none_or(|test| test(&gate.samples));
+            // Local patch: speech stopped long ago and only the room's bumps
+            // are holding the pause open (see STALL). A rolling turn ends on
+            // its transcript instead (over music, a voice stops counting as
+            // sustained, so its loudest sound is no guide).
+            let stalled = gate.controlled
+                && !room.rolls()
+                && speech.near_end > 0
+                && gate.samples.len() >= speech.near_end + silence + STALL;
+            let pause = (paused >= silence || stalled) && check.is_none_or(|test| test(&gate.samples));
             // Local patch: a live utterance with no pause in HARD_BOUND is
             // committed rather than dropped, so a loud room degrades to
             // chunked transcription instead of going deaf. A file still
@@ -964,13 +1011,23 @@ impl Speech for Transcriber {
         };
         let controlled = policy.is_some();
         let (closer, closes) = tokio::sync::mpsc::unbounded_channel();
-        let chunks = segments(ctx.clone(), pcm, policy, controlled.then_some(closes));
+        let room_level = Arc::new(std::sync::atomic::AtomicU32::new(f32::INFINITY.to_bits()));
+        let chunks = segments(
+            ctx.clone(),
+            pcm,
+            policy,
+            controlled.then_some(closes),
+            controlled.then(|| room_level.clone()),
+        );
         let mut chunks = if controlled {
             continuous(chunks)
         } else {
             chunks
         };
-        let client = self.clone();
+        let mut client = self.clone();
+        if controlled {
+            client.room = room_level;
+        }
         output(ctx.clone(), move |events| async move {
             let request = |samples: Pcm, kind: &'static str| {
                 let client = client.clone();
@@ -1818,7 +1875,7 @@ mod tests {
             let frames: Vec<Vec<i16>> = input.chunks(BLOCK).map(<[_]>::to_vec).collect();
             let events = tokio::time::timeout(
                 Duration::from_secs(60),
-                segments(ctx, stream::iter(frames).boxed(), Some(policy), None)
+                segments(ctx, stream::iter(frames).boxed(), Some(policy), None, None)
                     .try_collect::<Vec<_>>(),
             )
             .await
@@ -1878,7 +1935,7 @@ mod tests {
             };
             let (closer, closes) = tokio::sync::mpsc::unbounded_channel();
             let frames: Vec<Vec<i16>> = input.chunks(BLOCK).map(<[_]>::to_vec).collect();
-            let mut out = segments(ctx, stream::iter(frames).boxed(), Some(policy), Some(closes));
+            let mut out = segments(ctx, stream::iter(frames).boxed(), Some(policy), Some(closes), None);
             let mut sent = Vec::new();
             let mut rolls = 0;
             while let Some(event) = tokio::time::timeout(Duration::from_secs(60), out.next())

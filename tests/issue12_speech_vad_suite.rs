@@ -1154,7 +1154,9 @@ async fn music_heard_only_as_tags_never_becomes_a_command() {
     assert!(finals(&events).is_empty(), "{events:?}");
     assert_no_partial_left_hanging(&events);
     let recognizer = recognizer.lock().unwrap();
-    assert_eq!(recognizer.most, 1);
+    // Never two at once (and, since turns of music alone now end on their
+    // own, possibly none).
+    assert!(recognizer.most <= 1);
     // At most one pass per 0.8 s of open turn.
     assert!(recognizer.heard.len() <= 25 * 5 / 4, "{}", recognizer.heard.len());
 }
@@ -1251,6 +1253,91 @@ async fn a_short_guess_whisper_doubts_is_dropped_but_spoken_words_are_not() {
     let finals = finals(&events);
     assert_eq!(finals.len(), 1, "{events:?}");
     assert_eq!(finals[0].1, "Thank you.");
+}
+
+// Local patch: knocks and shuffles after a command (each long enough to
+// hold the turn, all well under the voice) kept the pause from completing,
+// so the command waited for the 10 s bound. Once the voice has been gone for
+// the pause plus 2 s, the turn ends.
+#[tokio::test]
+async fn room_bumps_after_a_command_do_not_hold_it_to_the_hard_bound() {
+    let (stt, listener) = local_base().await;
+    fake_recognizer(listener, Duration::from_millis(20), |clip| {
+        if words_in(clip) > 0 { "Open calculator." } else { "" }.into()
+    });
+    let still = |blocks: usize| ambient().repeat(blocks);
+    let bump = || [tone(1500.0, 5), still(20)].concat();
+    let audio = [still(100), voice(2), bump().repeat(20), still(100)].concat();
+    let events = listen(stt.as_ref(), audio, &quick_turns()).await;
+    let finals = finals(&events);
+    assert_eq!(finals.len(), 1, "{events:?}");
+    assert_eq!(finals[0].1, "Open calculator.");
+    // The voice ends at 4 s; the hard bound would have ended the turn at 12 s.
+    assert!(finals[0].0 < Duration::from_millis(7_500), "{finals:?}");
+    assert_no_partial_left_hanging(&events);
+}
+
+// Local patch: in a quiet room a short command is not checked again with
+// verbose_json (which costs ~0.45 s more): one request, and the final as
+// soon as the pause is confirmed.
+#[tokio::test]
+async fn in_a_quiet_room_a_short_command_needs_one_request() {
+    let (stt, listener) = local_whisper().await;
+    let heard = fake_whisper_with_confidence(
+        listener,
+        Duration::from_millis(20),
+        |_| "Open calculator.".into(),
+        Some(|_| -0.1),
+    );
+    let (mic, pcm) = unbounded();
+    let mut events = speech::open_controlled(stt.as_ref(), context(), pcm.boxed(), &quick_turns());
+    // Ambient at ~190 RMS (the MacBook microphone), then two words.
+    let command = [
+        ambient().repeat(25),
+        tone(2500.0, 15),
+        ambient().repeat(8),
+        tone(2500.0, 15),
+        ambient().repeat(20), // 400 ms after the last word
+    ]
+    .concat();
+    mic.unbounded_send(command).unwrap();
+    assert_eq!(
+        events.try_next().await.unwrap(),
+        Some(SpeechEvent::SpeechStarted)
+    );
+    assert_eq!(
+        events.try_next().await.unwrap(),
+        Some(SpeechEvent::Partial("Open calculator.".into()))
+    );
+    let confirmed = Instant::now();
+    mic.unbounded_send(ambient().repeat(25)).unwrap();
+    assert_eq!(
+        events.try_next().await.unwrap(),
+        Some(SpeechEvent::Final("Open calculator.".into()))
+    );
+    assert!(confirmed.elapsed() < Duration::from_millis(50));
+    assert_eq!(heard.lock().unwrap().heard.len(), 1);
+}
+
+// Local patch: ...but a knock in the same quiet room (far quieter than a
+// voice at the microphone) is still checked, and Whisper's doubtful
+// "Thank you." for it is dropped.
+#[tokio::test]
+async fn in_a_quiet_room_a_knock_is_still_checked() {
+    let (stt, listener) = local_whisper().await;
+    let heard = fake_whisper_with_confidence(
+        listener,
+        Duration::from_millis(20),
+        |_| "Thank you.".into(),
+        Some(|_| -0.8),
+    );
+    let still = |blocks: usize| ambient().repeat(blocks);
+    let knock = [tone(1400.0, 2), tone(700.0, 12)].concat();
+    let audio = [still(100), knock, still(100)].concat();
+    let events = listen(stt.as_ref(), audio, &quick_turns()).await;
+    assert!(finals(&events).is_empty(), "{events:?}");
+    assert_no_partial_left_hanging(&events);
+    assert!(heard.lock().unwrap().heard.len() >= 2);
 }
 
 // Local patch: measurement on generated clips against the local whisper.cpp
