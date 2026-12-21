@@ -283,6 +283,9 @@ fn without_heredocs(command: &str) -> String {
                 || line.contains("$(")
                 || line.contains("${")
                 || line.contains("$[")
+                || line.contains("$'")
+                || line.contains("$\"")
+                || quote.is_some()
                 || line.matches("<<").count() > 1
                 || out.iter().any(|l| l.ends_with('\\'))
             {
@@ -697,6 +700,7 @@ mod tests {
             "cat <<X \\\n| sh\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
             "echo ${a:-<<X}\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
             "echo $[1<<X]\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
+            "echo $'a\\'' <<X 'b\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX\n'",
             "echo `true`# <<X\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
             "cat <<X-1\nhello\nX-1\ncp ~/Desktop/notes.txt ~/Desktop/report.txt",
             "cat <<X\nhello\n  X\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX\ncp ~/Desktop/notes.txt ~/Desktop/report.txt",
