@@ -4233,10 +4233,16 @@ async fn paused_reload_replaces_retained_memory_before_the_first_http_and_realti
                     request.reply_with_inspections("ok", &[]).await;
                     prefix
                 } else {
-                    let mut ws =
-                        tokio_tungstenite::accept_async(accept_live_connection(&listener).await)
-                            .await
-                            .unwrap();
+                    // After resume the paused task reconnects, then the new
+                    // command replaces it and that socket closes before its
+                    // handshake. Wait for the connection that speaks.
+                    let connection = loop {
+                        let connection = accept_live_connection(&listener).await;
+                        if connection.peek(&mut [0]).await.unwrap() > 0 {
+                            break connection;
+                        }
+                    };
+                    let mut ws = tokio_tungstenite::accept_async(connection).await.unwrap();
                     send(&mut ws, json!({"type":"session.created"})).await;
                     let session = receive(&mut ws).await["session"].clone();
                     send(&mut ws, json!({"type":"session.updated","session":session})).await;
