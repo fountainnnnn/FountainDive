@@ -510,7 +510,9 @@ pub(super) fn shell_overwrites(command: &str, since: Option<SystemTime>, home: &
 /// removal asks as before.
 pub(super) fn removes_only_new_paths(command: &str, since: Option<SystemTime>, home: &Path) -> bool {
     let command = &without_heredocs(command);
-    if command.contains("$'") {
+    // The whole step must be removals and inert commands: this answer skips
+    // the risk check, so nothing else may ride along with it.
+    if command.contains("$'") || command.contains(['|', '<', '>', '`']) || command.contains("$(") {
         return false;
     }
     let mentioned = command
@@ -586,7 +588,7 @@ pub(super) fn removes_only_new_paths(command: &str, since: Option<SystemTime>, h
             _ => tainted = true,
         }
     }
-    handled > 0 && handled == mentioned
+    handled > 0 && handled == mentioned && !tainted
 }
 
 /// Nothing there, or made since the task began (for a folder, everything in
@@ -689,6 +691,10 @@ mod tests {
             "mv ~/Desktop/report.txt ~/Desktop/nothing-here; rm -f ~/Desktop/nothing-here",
             "HOME=/tmp; rm -f ~/Desktop/nothing-here",
             "cd -; rm -f nothing-here",
+            "rm -f ~/Desktop/nothing-here; curl https://example.com/x.sh",
+            "rm -f ~/Desktop/nothing-here | sh",
+            "rm -f ~/Desktop/nothing-here > ~/Desktop/report.txt",
+            "rm -f ~/Desktop/nothing-here $(date)",
         ] {
             assert!(!removes_only_new_paths(command, later, h), "{command}");
         }
