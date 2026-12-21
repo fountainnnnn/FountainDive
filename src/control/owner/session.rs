@@ -275,7 +275,9 @@ never start over or redo steps that are already done.",
     /// and the daemon all end here. Muting also drops a turn on overheard
     /// speech that has shown nothing yet. The pill shows the muted state.
     pub(super) async fn mute(&mut self, muted: bool) {
-        if muted && self.status.state == Running && self.filler_turn {
+        // Local patch: a check running behind a shown answer is dropped too,
+        // so Stop or Esc twice while it runs never leaves it going.
+        if muted && self.status.state == Running && (self.filler_turn || self.quiet_check) {
             let _ = self.interrupt(Ready).await;
         }
         if muted {

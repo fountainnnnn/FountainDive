@@ -512,7 +512,7 @@ pub(super) fn removes_only_new_paths(command: &str, since: Option<SystemTime>, h
     let command = &without_heredocs(command);
     // The whole step must be removals and inert commands: this answer skips
     // the risk check, so nothing else may ride along with it.
-    if command.contains("$'") || command.contains(['|', '<', '>', '`']) || command.contains("$(") {
+    if command.contains("$'") || command.contains(['|', '<', '>', '`', '(', ')', '{', '}', '\\']) {
         return false;
     }
     let mentioned = command
@@ -695,6 +695,9 @@ mod tests {
             "rm -f ~/Desktop/nothing-here | sh",
             "rm -f ~/Desktop/nothing-here > ~/Desktop/report.txt",
             "rm -f ~/Desktop/nothing-here $(date)",
+            "rm -rf ~/Desktop/{nothing-here,report.txt}",
+            "rm -f ~/Desktop/nothing-here(N)",
+            "rm -f ~/Desktop/nothing\\ here",
         ] {
             assert!(!removes_only_new_paths(command, later, h), "{command}");
         }
