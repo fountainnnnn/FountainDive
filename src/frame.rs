@@ -363,13 +363,39 @@ pub(crate) fn changed(
     }
     // Check actual pixels as well: a caret can change a bin, and a small edit
     // can vanish in its average.
-    let roi = before_sig
-        .dirty(after_sig, after.bounds, after.frame.dimensions())
-        .unwrap_or(before.bounds);
+    let dirty = before_sig.dirty(after_sig, after.bounds, after.frame.dimensions());
+    // Local patch: menu bar extras (clocks, CPU and network meters) redraw on
+    // their own every second or so. A change that stays inside the menu bar
+    // made every action look like it changed the screen and kept settling
+    // from ever seeing a still screen (up to its 1.5 s bound).
+    if dirty.is_some_and(|roi| in_menu_bar(after, roi)) {
+        return false;
+    }
+    let roi = dirty.unwrap_or(before.bounds);
     matches!(
         FrameGate::default().compare_roi(before, after, roi),
         RoiComparison::MeaningfulChange
     )
+}
+
+/// Local patch: the macOS menu bar's height in points, notched displays
+/// included (about 37 pt; 24 pt without a notch).
+const MENU_BAR_POINTS: f64 = 38.0;
+
+/// Local patch: whether a changed area lies wholly in the menu bar strip at
+/// the top of one display. macOS only: elsewhere the top of a display is
+/// ordinary window content.
+fn in_menu_bar(obs: &Observation, roi: Rect) -> bool {
+    cfg!(target_os = "macos")
+        && obs.monitors.iter().any(|m| {
+            let strip = (MENU_BAR_POINTS * m.scale_factor.max(1.0)).round() as i64;
+            let (rx, ry) = (i64::from(roi.x), i64::from(roi.y));
+            let (mx, my) = (i64::from(m.bounds.x), i64::from(m.bounds.y));
+            rx >= mx
+                && rx + i64::from(roi.width) <= mx + i64::from(m.bounds.width)
+                && ry >= my
+                && ry + i64::from(roi.height) <= my + strip
+        })
 }
 
 /// Map inclusive source pixel endpoints into a possibly reduced capture.
@@ -395,4 +421,62 @@ pub(crate) fn frame_roi(obs: &Observation, roi: Rect) -> Option<(u32, u32, u32, 
         obs.frame.height(),
     )?;
     Some((x, y, w, h))
+}
+
+#[cfg(test)]
+mod menu_bar_tests {
+    use super::*;
+    use crate::desktop::MonitorInfo;
+    use std::sync::Arc;
+
+    fn obs(frame: image::RgbaImage) -> Observation {
+        let bounds = Rect { x: 0, y: 0, width: 400, height: 300 };
+        Observation {
+            observation_id: 1,
+            captured_at: tokio::time::Instant::now(),
+            bounds,
+            frame: Arc::new(frame),
+            monitors: vec![MonitorInfo {
+                id: "1".into(),
+                bounds,
+                scale_factor: 2.0,
+                primary: true,
+                work_area: None,
+            }],
+            active_window: None,
+            pointer: None,
+        }
+    }
+
+    fn with_block(y: u32) -> image::RgbaImage {
+        let mut frame = image::RgbaImage::from_pixel(400, 300, image::Rgba([20, 20, 20, 255]));
+        for row in y..y + 12 {
+            for col in 300..340 {
+                frame.put_pixel(col, row, image::Rgba([230, 230, 230, 255]));
+            }
+        }
+        frame
+    }
+
+    /// Local patch: a meter redrawing in the menu bar is not a change; the
+    /// same redraw below the menu bar is.
+    #[test]
+    fn a_change_only_in_the_menu_bar_is_not_a_change() {
+        let base = obs(image::RgbaImage::from_pixel(400, 300, image::Rgba([20, 20, 20, 255])));
+        let check = |after: &Observation| {
+            changed(&base, &FrameSignature::new(&base.frame), after, &FrameSignature::new(&after.frame))
+        };
+        assert_eq!(check(&obs(with_block(20))), !cfg!(target_os = "macos"));
+        assert!(check(&obs(with_block(150))));
+        let mut no_monitors = obs(with_block(20));
+        no_monitors.monitors.clear();
+        let mut base_bare = base.clone();
+        base_bare.monitors.clear();
+        assert!(changed(
+            &base_bare,
+            &FrameSignature::new(&base_bare.frame),
+            &no_monitors,
+            &FrameSignature::new(&no_monitors.frame)
+        ));
+    }
 }

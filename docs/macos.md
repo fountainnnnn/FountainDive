@@ -14,6 +14,8 @@ How FountainDive captures the screen, handles permissions and listens on macOS. 
 - Build from source with the macOS 14 SDK or newer. The Objective-C bridge (`build.rs`) defaults to an `11.0` deployment target, matching the release workflow.
 - If you override `MACOSX_DEPLOYMENT_TARGET`, keep it below `14.0` to retain the runtime Quartz fallback on older systems.
 
+After each action FountainDive waits for the screen to change and then hold still before it takes the screenshot the model sees, and it tells the model whether anything changed. Changes that stay inside a display's menu bar strip (the top 38 points) are left out of that judgement, because menu bar extras such as clocks and CPU or network meters redraw on their own every second or so.
+
 ## Speech while other apps play sound
 
 With a wake word configured, FountainDive checks whether another app is playing sound (CoreAudio process objects, macOS 14.2 or later; polled four times a second off the control loop). While one is, and for two seconds after it stops, speech without the wake word is presumed to be that audio and starts nothing; "stop" still stops a running task. On older macOS this check reports nothing and speech is handled as before. For automated spoken tests only, `FOUNTAINDIVE_MEDIA_GATE=off` turns this presumption off (see [configuration.md](configuration.md#testing-switches)). Separately, a turn started or steered by speech without the wake word always asks before sending, including prompts to AI assistants.
