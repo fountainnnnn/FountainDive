@@ -293,9 +293,9 @@ impl SafetyAdmission {
         // Local patch: a freehand stroke presses and releases the button. A
         // press or release on a control whose label would need confirmation
         // as a click (Send, Delete...) needs the same confirmation.
-        let review = gate::requires_review(update)
-            || strokes_touch_gated_control(update, work).await
+        let extra = strokes_touch_gated_control(update, work).await
             || self.overwrites_existing_data(update);
+        let review = gate::requires_review(update) || extra;
         let floor = if mode == ExecutionMode::StepConfirm
             || auth
             || (self.media_turn && acts_beyond_looking(update))
@@ -310,7 +310,9 @@ impl SafetyAdmission {
             // Local patch: judge from the screen whether this sends a message
             // or submits a form, in any app or website. Other reasons to ask
             // (a destructive command, emptying the Trash) still apply.
-            let other = review && !gate::presses_return(update);
+            // Local patch (security review): only the new-line reason goes to
+            // the send check; every other reason still asks.
+            let other = gate::review_beyond_newline(update) || extra;
             let observation = work.capture(work.capture_request.clone()).await?;
             // Local patch: the app in front, and its window title as marked
             // untrusted data; from the picture alone the judge took a prompt
@@ -323,7 +325,7 @@ impl SafetyAdmission {
                 || super::send_judge::sends_or_submits(
                     &model,
                     &observation.frame,
-                    &gate::describe(update),
+                    &gate::describe_for_judge(update),
                     self.ai_prompt_trusted,
                     place.as_ref().map(|(app, title)| (app.as_str(), title.as_str())),
                 )

@@ -136,10 +136,6 @@ pub(super) struct Owner {
     pub(super) last_step_sure: bool,
     /// Local patch: the user added to or corrected this task while it ran.
     pub(super) steered_in_task: bool,
-    /// Local patch: the turn's trust before overheard words were passed to
-    /// the model mid-task; restored if the model answered them with [skip]
-    /// and did nothing in between.
-    pub(super) trust_before_overheard: Option<bool>,
     pending: Option<Pending>,
     active_command: Option<ToolCall>,
     hud_command: Option<Arc<str>>,
@@ -367,7 +363,6 @@ impl Owner {
             step_sure: false,
             last_step_sure: false,
             steered_in_task: false,
-            trust_before_overheard: None,
             pending: None,
             active_command: None,
             hud_command: None,
@@ -1851,9 +1846,11 @@ impl Owner {
     /// effect, and let the repeat guard know whether the screen changed.
     fn note_step_effect(&mut self, effect: settle::StepEffect) {
         self.acted_since_check = true;
-        // Local patch: scripts are judged by their own exit status; screen
-        // actions by a change that settled.
-        self.step_sure = !effect.judged || (effect.changed && !effect.still_changing);
+        // Local patch: only a script's own exit status confirms a step. A
+        // screen change after a click or a launch does not show that the
+        // right thing happened (a launch "succeeded" while the file the user
+        // asked for was never opened), so those keep the end-of-task check.
+        self.step_sure = !effect.judged;
         let note = if effect.judged {
             self.repeats.record(effect.changed)
         } else {
@@ -1883,11 +1880,6 @@ impl Owner {
 
     /// `observation`: the screenshot the call (or its action block) refers to.
     fn admit(&mut self, mut update: Update, reply: Destination, observation: Option<u64>) {
-        // Local patch: the model acted after overheard words reached it, so
-        // they may have steered this step: the turn stays overheard.
-        if reply.tool.is_some() {
-            self.trust_before_overheard = None;
-        }
         if !self.permits(&reply.origin) {
             self.finish_step(reply, None, Ok(self.nack("Execution authority expired")));
             return;

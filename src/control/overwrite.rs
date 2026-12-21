@@ -190,7 +190,86 @@ fn loses_data(path: &Path, since: Option<SystemTime>) -> Option<String> {
 
 /// Local patch: Some(reason) when the command would overwrite existing data,
 /// or overwrites a destination that cannot be worked out from its text.
+/// Local patch: drop the bodies of here-documents (`<<EOF` ... `EOF`): they
+/// are input text for a command, not commands, and reading them as commands
+/// made a Python script's lines look like shells and moves.
+fn without_heredocs(command: &str) -> String {
+    let mut out = Vec::new();
+    let mut ending: Option<String> = None;
+    // Quote state carries across lines: a `<<` inside a quoted string (or
+    // inside `$(( ))` arithmetic) is not a here-document, and treating it as
+    // one would hide the real commands on the lines after it.
+    let mut quote: Option<char> = None;
+    for line in command.split('\n') {
+        if let Some(end) = &ending {
+            if line.trim() == end {
+                ending = None;
+            }
+            continue;
+        }
+        out.push(line);
+        let chars: Vec<char> = line.chars().collect();
+        let mut arithmetic = 0usize;
+        let mut at = None;
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            match quote {
+                Some('\'') => {
+                    if c == '\'' {
+                        quote = None;
+                    }
+                }
+                Some(_) => {
+                    if c == '\\' {
+                        i += 1;
+                    } else if c == '"' {
+                        quote = None;
+                    }
+                }
+                None => match c {
+                    '\\' => i += 1,
+                    '\'' | '"' => quote = Some(c),
+                    '(' if chars.get(i + 1) == Some(&'(') => {
+                        arithmetic += 1;
+                        i += 1;
+                    }
+                    ')' if arithmetic > 0 && chars.get(i + 1) == Some(&')') => {
+                        arithmetic -= 1;
+                        i += 1;
+                    }
+                    '<' if arithmetic == 0 && at.is_none() && chars.get(i + 1) == Some(&'<') => {
+                        if chars.get(i + 2) == Some(&'<') {
+                            // `<<<` is a here-string on the same line.
+                            i += 2;
+                        } else {
+                            at = Some(i + 2);
+                            i += 1;
+                        }
+                    }
+                    _ => {}
+                },
+            }
+            i += 1;
+        }
+        if let Some(at) = at {
+            let rest: String = chars[at..].iter().collect();
+            let rest = rest.trim_start_matches(['-', '~']).trim_start();
+            let word: String = rest
+                .trim_start_matches(['\'', '"'])
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !word.is_empty() {
+                ending = Some(word);
+            }
+        }
+    }
+    out.join("\n")
+}
+
 pub(super) fn shell_overwrites(command: &str, since: Option<SystemTime>, home: &Path) -> Option<String> {
+    let command = &without_heredocs(command);
     let unknown = |what: &str| Some(format!("cannot tell from the command what {what} would replace"));
     let mut cwd: Option<PathBuf> = Some(home.to_path_buf());
     let tokens = tokens(command);
@@ -233,7 +312,15 @@ pub(super) fn shell_overwrites(command: &str, since: Option<SystemTime>, home: &
         // The command itself, after env assignments and simple prefixes.
         let mut rest = words.as_slice();
         while let Some(((head, _), tail)) = rest.split_first() {
-            if head.contains('=') && !head.starts_with('-') || matches!(*head, "sudo" | "command" | "env" | "nohup" | "time" | "builtin" | "exec") {
+            // Local patch: shell keywords (if ... then ... fi, while ... do)
+            // lead into a command; they are not commands of their own.
+            if head.contains('=') && !head.starts_with('-')
+                || matches!(
+                    *head,
+                    "sudo" | "command" | "env" | "nohup" | "time" | "builtin" | "exec" | "if" | "then"
+                        | "else" | "elif" | "fi" | "do" | "done" | "while" | "until" | "!" | "{" | "}"
+                )
+            {
                 rest = tail;
             } else {
                 break;
@@ -373,9 +460,13 @@ mod tests {
     }
 
     fn home() -> Dir {
+        // A counter as well: tests run in parallel and the clock alone can
+        // give two of them the same folder.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "fd-overwrite-{}-{}",
+            "fd-overwrite-{}-{}-{}",
             std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -519,6 +610,42 @@ mod tests {
             "echo hi > ~/desk-link/new-name.txt",
         ] {
             assert!(!asks(command, h), "{command}");
+        }
+    }
+
+    /// Local patch: commands inside if/then/else and loops are judged as
+    /// themselves; a loop over unknown names still asks.
+    #[test]
+    fn shell_keywords_lead_into_commands() {
+        let dir = home();
+        let h = dir.0.as_path();
+        let free = "if [ -d \"$HOME/Desktop/sub\" ]; then mv \"$HOME/Desktop/sub\" \"$HOME/Desktop/renamed\"; fi";
+        assert!(!asks(free, h), "{free}");
+        let over = "if true; then cp ~/Desktop/notes.txt ~/Desktop/report.txt; fi";
+        assert!(asks(over, h), "{over}");
+        let looped = "for f in ~/Desktop/*.txt; do mv \"$f\" \"$f.bak\"; done";
+        assert!(asks(looped, h), "{looped}");
+    }
+
+    /// Local patch: here-document bodies are text, not commands; the command
+    /// that writes them is still judged.
+    #[test]
+    fn here_document_bodies_are_not_read_as_commands() {
+        let dir = home();
+        let h = dir.0.as_path();
+        let script = "cat > /tmp/fd-eval-make.py << 'PY'\nimport os\nos.system('sh -c true')\nsource = 1\nPY\npython3 /tmp/fd-eval-make.py";
+        assert!(!asks(script, h), "{script}");
+        let over = "cat > ~/Desktop/report.txt <<EOF\nhello\nEOF";
+        assert!(asks(over, h), "{over}");
+        // A `<<` inside quotes or arithmetic is not a here-document and must
+        // not hide the commands after it.
+        for hidden in [
+            "echo \"<<X\"\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
+            "echo '<<X'\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
+            "n=$((1<<X))\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
+            "echo \"a\n<<X\"\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
+        ] {
+            assert!(asks(hidden, h), "{hidden}");
         }
     }
 

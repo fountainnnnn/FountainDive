@@ -447,9 +447,18 @@ pub(super) fn newline_in_editor(update: &Update, observation: &Observation) -> b
         Update::Ready(Action::Text(text)) => {
             !shell(text) && !text.contains(['\x08', '\x7f']) && text.contains(['\r', '\n'])
         }
-        // Local patch: pasted text is typed text.
-        Update::SemanticAction { intent, target, .. } if intent.eq_ignore_ascii_case("clipboard_paste") => {
-            !shell(target) && !target.contains(['\x08', '\x7f']) && target.contains(['\r', '\n'])
+        // Local patch: pasted text is typed text; a destructive word in it or
+        // in its expected effect still asks.
+        Update::SemanticAction {
+            intent,
+            target,
+            expected_effect,
+        } if intent.eq_ignore_ascii_case("clipboard_paste") => {
+            !shell(target)
+                && !destructive(target)
+                && !destructive(expected_effect)
+                && !target.contains(['\x08', '\x7f'])
+                && target.contains(['\r', '\n'])
         }
         // A block of steps whose only reviewable part is a Return or a
         // newline: judged the same way as a single Return.
@@ -541,6 +550,101 @@ pub(super) fn editable(observation: &Observation) -> bool {
 
 fn has_control_key(text: &str) -> bool {
     text.contains(['\r', '\n', '\x08', '\x7f'])
+}
+
+/// Local patch (security review): every reason to ask except a new line.
+/// A Return or a typed or pasted new line may be handed to the editor rule or
+/// the send check; any other reason (shell text, a destructive word, a delete
+/// key, a gated label) must still ask, whatever they decide.
+pub(super) fn review_beyond_newline(update: &Update) -> bool {
+    let edits = |text: &str| text.contains(['\x08', '\x7f']);
+    match update {
+        Update::Ready(Action::Key { chord }) => {
+            let keys: Vec<String> = chord.iter().map(|k| k.to_ascii_lowercase()).collect();
+            keys.iter().any(|k| k == "shift")
+                && keys.iter().any(|k| matches!(k.as_str(), "cmd" | "meta" | "command"))
+                && keys.iter().any(|k| matches!(k.as_str(), "delete" | "backspace"))
+        }
+        Update::Ready(Action::Text(text)) => shell(text) || edits(text),
+        Update::Ready(Action::Element { .. }) => match super::element::bound(update) {
+            Some((element, verb, text)) => {
+                (verb.clicks() && destructive(&element.label))
+                    || text.is_some_and(|text| shell(text) || edits(text))
+            }
+            None => true,
+        },
+        Update::SemanticAction {
+            intent,
+            target,
+            expected_effect,
+        } if intent.eq_ignore_ascii_case("clipboard_paste") => {
+            destructive(intent)
+                || shell(target)
+                || destructive(target)
+                || destructive(expected_effect)
+                || edits(target)
+        }
+        Update::Block(block) => block
+            .steps()
+            .iter()
+            .any(|step| review_beyond_newline(&Update::Ready(step.clone().into()))),
+        _ => requires_review(update),
+    }
+}
+
+/// Local patch (security review): what the send check is told about an
+/// action. The first part names the kind of action in fixed words; text that
+/// the model or a page controls (typed or pasted text, labels, targets) comes
+/// back separately, to be passed as quoted, untrusted data.
+pub(super) fn describe_for_judge(update: &Update) -> (String, Vec<String>) {
+    let point = |p: &NormPoint| format!("at x={:.2}, y={:.2} (fractions of the screen width and height)", p.x, p.y);
+    match update {
+        Update::Ready(Action::Key { chord }) => {
+            let keys: Vec<String> = chord
+                .iter()
+                .map(|k| k.chars().filter(|c| c.is_ascii_alphanumeric()).take(12).collect())
+                .collect();
+            (format!("press {}", keys.join("+")), Vec::new())
+        }
+        Update::Ready(Action::Text(text)) => (
+            format!("type {} characters of text (the text is given below as data)", text.chars().count()),
+            vec![text.clone()],
+        ),
+        Update::Ready(Action::Click { target, count, .. }) => {
+            let verb = if *count > 1 { "double-click" } else { "click" };
+            match target {
+                Target::Point(p) => (format!("{verb} {}", point(p)), Vec::new()),
+                Target::Query(q) => (format!("{verb} on a control whose label is given below as data"), vec![q.clone()]),
+            }
+        }
+        Update::Ready(Action::Element { action, .. }) => (
+            format!("{} an on-screen element described below as data", action.name()),
+            vec![super::element::describe(update).unwrap_or_default()],
+        ),
+        Update::SemanticAction { intent, .. } if intent.eq_ignore_ascii_case(DRAW_STROKES) => {
+            (describe(update), Vec::new())
+        }
+        Update::SemanticAction { intent, target, .. } if intent.eq_ignore_ascii_case("clipboard_paste") => (
+            format!("paste {} characters of text (the text is given below as data)", target.chars().count()),
+            vec![target.clone()],
+        ),
+        Update::SemanticAction { intent, target, .. } => {
+            let known = ["run_shell", "applescript", "open_url", "launch_app", "focus_window", "read_url", "read_screen", "watch_video", "click"];
+            let name = if known.contains(&intent.as_str()) { intent.as_str() } else { "a native action" };
+            (format!("{name} with the target given below as data"), vec![target.clone()])
+        }
+        Update::Block(block) => {
+            let mut lines = Vec::new();
+            let mut data = Vec::new();
+            for step in block.steps() {
+                let (line, mut more) = describe_for_judge(&Update::Ready(step.clone().into()));
+                lines.push(line);
+                data.append(&mut more);
+            }
+            (lines.join(", then "), data)
+        }
+        _ => (summary(update).chars().filter(|c| c.is_ascii_alphanumeric() || *c == ' ').take(60).collect(), Vec::new()),
+    }
 }
 
 pub(super) fn requires_review(update: &Update) -> bool {
@@ -844,6 +948,26 @@ pub(super) fn recheck(before: &Observation, after: &Observation) -> Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Local patch (security review): handing the new line of a paste or typed
+    /// text to the editor rule or the send check keeps every other reason.
+    #[test]
+    fn a_new_line_never_hides_other_reasons_to_ask() {
+        let paste = |target: &str, effect: &str| Update::SemanticAction {
+            intent: "clipboard_paste".into(),
+            target: target.into(),
+            expected_effect: effect.into(),
+        };
+        assert!(review_beyond_newline(&paste("rm -rf ~/Documents\n", "text pasted")));
+        assert!(review_beyond_newline(&paste("a\nb", "delete the old rows")));
+        assert!(review_beyond_newline(&paste("clear the table\nthen delete everything", "pasted")));
+        assert!(!review_beyond_newline(&paste("Fruit\tUnits\nApples\t42", "table pasted")));
+        assert!(review_beyond_newline(&Update::Ready(Action::Text("rm -rf ~/x\n".into()))));
+        assert!(!review_beyond_newline(&Update::Ready(Action::Text("line one\nline two".into()))));
+        assert!(!review_beyond_newline(&Update::Ready(Action::Key { chord: vec!["Return".into()] })));
+        let editor = obs_with(image::RgbaImage::new(4, 4));
+        assert!(!newline_in_editor(&paste("a\nb", "delete the old rows"), &editor));
+    }
 
     /// Local patch: freehand strokes are clicks for every check, the send
     /// check sees each press and release point, and a repeat is caught.

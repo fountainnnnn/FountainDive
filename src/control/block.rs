@@ -73,6 +73,12 @@ pub enum ActionBlockStep {
     Wait {
         ms: u64,
     },
+    /// Local patch: drag from one point to another, so several shapes can be
+    /// placed or joined in one model step.
+    Drag {
+        from: Target,
+        to: Target,
+    },
     /// Local patch: act on a numbered element; see [`Action::Element`].
     Element {
         number: u32,
@@ -99,6 +105,7 @@ impl From<ActionBlockStep> for Action {
             ActionBlockStep::PressKey { chord } => Self::Key { chord },
             ActionBlockStep::Scroll { target, delta } => Self::Scroll { target, delta },
             ActionBlockStep::Wait { ms } => Self::Wait(Duration::from_millis(ms)),
+            ActionBlockStep::Drag { from, to } => Self::Drag { from, to },
             ActionBlockStep::Element {
                 number,
                 action,

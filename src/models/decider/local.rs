@@ -301,6 +301,8 @@ fn risky(input: &RiskInput) -> bool {
         Update::Ready(Action::Text(_)) => false,
         Update::Block(block) => match block.steps() {
             [ActionBlockStep::Click { target, .. }] => target_risk(target) || blank(),
+            // Local patch: drags in a block are judged like a lone drag.
+            [ActionBlockStep::Drag { from, to }] => target_risk(from) || target_risk(to) || blank(),
             [ActionBlockStep::PressKey { .. }] => false,
             [ActionBlockStep::TypeText { .. }] => false,
             [_] => false,
@@ -308,6 +310,7 @@ fn risky(input: &RiskInput) -> bool {
             // when one of its clicks is (Return is gated by the gate's rules).
             steps => steps.iter().any(|step| {
                 matches!(step, ActionBlockStep::Click { target, .. } if target_risk(target))
+                    || matches!(step, ActionBlockStep::Drag { from, to } if target_risk(from) || target_risk(to))
             }),
         },
         _ => false,

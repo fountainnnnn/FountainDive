@@ -204,6 +204,8 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
                     "press_key":{"type":"object","properties":{"chord":{"type":"array","items":string,"minItems":1}},"required":["chord"]},
                     "scroll":{"type":"object","properties":{"target":target,"delta":{"type":"integer","minimum":-20,"maximum":20}},"required":["target","delta"]},
                     "wait":{"type":"object","properties":{"ms":{"type":"integer","minimum":0}},"required":["ms"]},
+                    // Local patch: drags in a block (placing or joining shapes).
+                    "drag":{"type":"object","properties":{"from":target,"to":target},"required":["from","to"]},
                     "element":{"type":"object","properties":element.clone(),"required":["number","action"]}
                 }}
             }}),
@@ -428,7 +430,7 @@ fn check_block_mode(motor: super::MotorMode, steps: &Value) -> Result<(), ToolEr
         return Ok(());
     };
     for step in steps {
-        for name in ["move", "click", "scroll"] {
+        for name in ["move", "click", "scroll", "drag"] {
             if let Some(args) = step.get(name) {
                 check_mode(motor, name, args)?;
             }
@@ -770,6 +772,23 @@ fn target(value: &Value, field: &str) -> Result<Target, ModelError> {
     )))
 }
 
+/// Local patch: move `count` and `button` written inside a click's target out
+/// to the click itself, unless the click already has its own.
+fn hoist_click_fields(body: &mut serde_json::Map<String, Value>) {
+    let Some(target) = body.get_mut("target").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let mut moved = Vec::new();
+    for key in ["count", "button"] {
+        if let Some(value) = target.remove(key) {
+            moved.push((key, value));
+        }
+    }
+    for (key, value) in moved {
+        body.entry(key).or_insert(value);
+    }
+}
+
 fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
     if !args.is_object() {
         return Err(invalid("Tool arguments must be a JSON object"));
@@ -802,6 +821,24 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
                             && let Ok(Target::Query(q)) = target(raw, "target")
                         {
                             body.insert("target".into(), json!({"query": q}));
+                        }
+                    }
+                    // Local patch: a click's count or button written inside its
+                    // target ({"target":{"point":..,"count":2}}) belongs to
+                    // the click. Models do this often; the whole block was
+                    // rejected and three rejections paused the task.
+                    if let Some(body) = map.get_mut("click").and_then(Value::as_object_mut) {
+                        hoist_click_fields(body);
+                    }
+                    // Local patch: the same for both ends of a drag step.
+                    if let Some(body) = map.get_mut("drag").and_then(Value::as_object_mut) {
+                        for end in ["from", "to"] {
+                            if let Some(raw) = body.get(end)
+                                && raw.is_string()
+                                && let Ok(Target::Query(q)) = target(raw, end)
+                            {
+                                body.insert(end.into(), json!({"query": q}));
+                            }
                         }
                     }
                 }
@@ -969,6 +1006,14 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
         "move" => Action::Move {
             target: target(&args["target"], "target")?,
         },
+        "click" if args["target"].get("count").is_some() || args["target"].get("button").is_some() => {
+            // Local patch: see hoist_click_fields.
+            let mut fixed = args.clone();
+            if let Some(body) = fixed.as_object_mut() {
+                hoist_click_fields(body);
+            }
+            return parse(name, &fixed);
+        }
         "click" => Action::Click {
             target: target(&args["target"], "target")?,
             button: match args.get("button") {
@@ -1197,6 +1242,45 @@ mod tests {
             json!({"intent":"Make it nicer","target":"Notes","expected_effect":"done"})
         )
         .is_ok_and(|u| matches!(u, Update::SemanticAction { intent, .. } if intent == "Make it nicer")));
+    }
+
+    /// Local patch: a click count or button written inside the target is
+    /// taken as the click's own, in a block and in the click tool.
+    #[test]
+    fn click_fields_inside_the_target_are_moved_to_the_click() {
+        let parsed = update(
+            "action_block",
+            json!({"steps":[{"click":{"target":{"point":{"x":0.46,"y":0.5},"count":2}}},{"type_text":{"text":"Plan"}}]}),
+        )
+        .unwrap();
+        let Update::Block(block) = parsed else { panic!("{parsed:?}") };
+        assert!(matches!(&block.steps()[0], crate::control::ActionBlockStep::Click { count: 2, .. }));
+        let click = update("click", json!({"target":{"point":{"x":0.4,"y":0.5},"button":"right"}})).unwrap();
+        assert!(matches!(click, Update::Ready(Action::Click { button: MouseButton::Right, count: 1, .. })));
+    }
+
+    /// Local patch: drags can be steps of an action block.
+    #[test]
+    fn action_blocks_carry_drag_steps() {
+        let parsed = update(
+            "action_block",
+            json!({"steps":[
+                {"press_key":{"chord":["Cmd","D"]}},
+                {"drag":{"from":{"point":{"x":0.3,"y":0.5}},"to":{"point":{"x":0.6,"y":0.5}}}},
+                {"drag":{"from":"Plan","to":"Build"}}
+            ]}),
+        )
+        .unwrap();
+        let Update::Block(block) = parsed else { panic!("{parsed:?}") };
+        assert!(matches!(
+            &block.steps()[1],
+            crate::control::ActionBlockStep::Drag { from: Target::Point(_), to: Target::Point(_) }
+        ));
+        assert!(matches!(
+            &block.steps()[2],
+            crate::control::ActionBlockStep::Drag { from: Target::Query(a), to: Target::Query(b) } if a == "Plan" && b == "Build"
+        ));
+        assert!(update("action_block", json!({"steps":[{"drag":{"from":{"point":{"x":0.3,"y":0.5}}}}]})).is_err());
     }
 
     /// Local patch: strokes become one native step with checked points.

@@ -197,7 +197,7 @@ pub(super) async fn blocked(intent: &str, target: &str) -> Option<String> {
             Permission::WouldAsk => {
                 tracing::warn!(app = %name, "script not run: it would ask for Automation permission");
                 return Some(format!(
-                    "Not run: FountainDive is not yet allowed to control {name}, and scripting it would put a macOS permission prompt in front of the user. Do this through {name}'s own window with clicks and keys instead. If it can only be done by script, tell the user once that it needs the Automation permission for {name} (System Settings > Privacy & Security > Automation) and why."
+                    "Not run: FountainDive is not yet allowed to control {name}, and scripting it would put a macOS permission prompt in front of the user. Do not script {name} again. Go straight to the next most direct route: a shell command if one can do it (files, folders, links, aliases, opening things), otherwise {name}'s own window with clicks and keys. Only if neither can, tell the user once that it needs the Automation permission for {name} (System Settings > Privacy & Security > Automation) and why."
                 ));
             }
             Permission::NotFound => {
@@ -209,7 +209,7 @@ pub(super) async fn blocked(intent: &str, target: &str) -> Option<String> {
             Permission::Denied => {
                 tracing::warn!(app = %name, "script not run: Automation permission refused");
                 return Some(format!(
-                    "Not run: the user has not allowed FountainDive to control {name} (Automation permission). Do this through {name}'s own window with clicks and keys instead, or tell the user once that it needs that permission."
+                    "Not run: the user has not allowed FountainDive to control {name} (Automation permission). Do not script {name} again. Use a shell command if one can do it, otherwise {name}'s own window, or tell the user once that it needs that permission."
                 ));
             }
         }
