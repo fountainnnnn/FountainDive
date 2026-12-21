@@ -521,6 +521,10 @@ impl Requests {
     const LATER: usize = 3;
 
     fn heard(&mut self, text: &str) {
+        // Local patch: the new-task note is not the user's words.
+        let text = text
+            .strip_prefix(crate::models::NEW_TASK_MARK)
+            .map_or(text, str::trim_start);
         let text: String = text.trim().chars().take(Self::EACH).collect();
         // Resuming a paused task continues it rather than starting another.
         if text.starts_with(RESUME_MARK) || text.starts_with(PAUSED_WORDS_MARK) {

@@ -146,6 +146,8 @@ impl Owner {
         self.review_ctrl = false;
         self.progress = gate::ProgressGuard::default();
         self.command_acted = false;
+        // Local patch: a fresh conversation holds no earlier requests.
+        self.task_history = false;
         self.models
             .brain
             .retire_session(&self.status.session_id)

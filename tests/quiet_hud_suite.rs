@@ -686,3 +686,26 @@ async fn typed_wait_pauses_the_task_without_reaching_the_model() {
         "the word reached the model"
     );
 }
+
+/// Local patch: a request that starts a new task after an earlier one says
+/// so to the model; the first request and a correction typed mid-task do not.
+#[tokio::test]
+async fn a_new_request_after_a_finished_task_is_marked_as_new() {
+    use fountaindive::models::NEW_TASK_MARK;
+    let rec = Recorder::listening(false);
+    let control = typed_turn(&rec).await;
+    let io = &rec.io;
+    // A correction while the first task runs.
+    control.command("make it tomorrow instead".into()).await.unwrap();
+    until("the correction", || io.raw_texts.lock().unwrap().len() >= 2).await;
+    say(io, "Done.");
+    finish(io);
+    until_state(&control, SessionState::Listening).await;
+    control.command("now open the weather".into()).await.unwrap();
+    until("the new request", || io.raw_texts.lock().unwrap().len() >= 3).await;
+    let raw = io.raw_texts.lock().unwrap().clone();
+    assert!(!raw[0].starts_with(NEW_TASK_MARK), "{raw:?}");
+    assert!(!raw[1].starts_with(NEW_TASK_MARK), "{raw:?}");
+    let last = raw.iter().rev().find(|t| t.contains("open the weather")).unwrap();
+    assert!(last.starts_with(NEW_TASK_MARK), "{raw:?}");
+}

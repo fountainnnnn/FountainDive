@@ -1536,7 +1536,7 @@ async fn unexpected_dormant_tool_call_retires_the_socket_without_acting_or_pausi
     let (mut fresh, _) = handshake(&listener).await;
     assert_eq!(
         receive(&mut fresh).await["realtimeInput"]["text"],
-        "Describe it again"
+        format!("{} Describe it again", fountaindive::models::NEW_TASK_MARK)
     );
     handle.stop().await.unwrap();
 }
@@ -1636,7 +1636,7 @@ async fn idle_rotation_keeps_setup_for_usage_only_and_retries_after_new_work() {
         handle.command("Continue".into()).await.unwrap();
         assert_eq!(
             receive(&mut replacement).await["realtimeInput"]["text"],
-            "Continue"
+            format!("{} Continue", fountaindive::models::NEW_TASK_MARK)
         );
         handle.stop().await.unwrap();
     }
@@ -1809,7 +1809,7 @@ async fn dormant_socket_has_no_turn_timeout_and_graceful_close_allows_next_comma
     );
     assert_eq!(
         receive(&mut new).await["realtimeInput"]["text"],
-        "Start a new description"
+        format!("{} Start a new description", fountaindive::models::NEW_TASK_MARK)
     );
     handle.stop().await.unwrap();
 }

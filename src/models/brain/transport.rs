@@ -222,6 +222,12 @@ impl Transport {
         }
     }
 
+    /// Local patch: whether requests go to OpenRouter, which can route each
+    /// request to the fastest of a model's providers.
+    pub fn is_openrouter(&self) -> bool {
+        self.base.host_str().is_some_and(|host| host == "openrouter.ai" || host.ends_with(".openrouter.ai"))
+    }
+
     pub fn post(&self, path: &str) -> RequestBuilder {
         self.client
             .post(self.url(path))

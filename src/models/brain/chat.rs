@@ -290,6 +290,13 @@ impl Codec for Protocol {
             .into_iter()
             .map(|f| json!({"type":"function","function":f}))
             .collect();
+        // Local patch: optional provider sorting on OpenRouter.
+        if cfg.transport.is_openrouter()
+            && payload.get("provider").is_none()
+            && let Some(provider) = crate::models::openrouter_provider("off")
+        {
+            payload["provider"] = provider;
+        }
         cfg.transport.post(path).json(&payload)
     }
 

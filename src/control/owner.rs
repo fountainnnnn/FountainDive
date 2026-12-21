@@ -136,6 +136,8 @@ pub(super) struct Owner {
     pub(super) last_step_sure: bool,
     /// Local patch: the user added to or corrected this task while it ran.
     pub(super) steered_in_task: bool,
+    /// Local patch: this conversation already holds an earlier request.
+    pub(super) task_history: bool,
     pending: Option<Pending>,
     active_command: Option<ToolCall>,
     hud_command: Option<Arc<str>>,
@@ -363,6 +365,7 @@ impl Owner {
             step_sure: false,
             last_step_sure: false,
             steered_in_task: false,
+            task_history: false,
             pending: None,
             active_command: None,
             hud_command: None,
@@ -1315,6 +1318,10 @@ impl Owner {
                     return;
                 }
                 if let Ok(BrainInput::Text(text)) = &result {
+                    // Local patch: the new-task note is not part of the words.
+                    let text = text
+                        .strip_prefix(crate::models::NEW_TASK_MARK)
+                        .map_or(text.as_str(), str::trim_start);
                     let caps = self.desktop.capabilities();
                     let active = self.last.as_ref().and_then(|o| o.active_window.as_ref());
                     if caps.capture

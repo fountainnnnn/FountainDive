@@ -124,7 +124,7 @@ async fn ask(
     let key = key()?;
     let frame = frame.clone();
     let image = tokio::task::spawn_blocking(move || jpeg(&frame)).await.ok()??;
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "model": model,
         "max_tokens": 300,
         "reasoning": {"effort": "minimal"},
@@ -133,6 +133,10 @@ async fn ask(
             {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{image}")}}
         ]}]
     });
+    // Local patch: the fastest provider, never a slow "flex" tier.
+    if let Some(provider) = crate::models::openrouter_provider("latency") {
+        body["provider"] = provider;
+    }
     let reply = reqwest::Client::new()
         .post("https://openrouter.ai/api/v1/chat/completions")
         .bearer_auth(key)

@@ -1836,6 +1836,13 @@ impl Owner {
         self.command_acted = false;
         self.command_origin = Some(CommandOrigin::CommittedSpeech);
         self.status.state = Running;
+        // Local patch: see NEW_TASK_MARK.
+        let text = if self.task_history {
+            format!("{} {text}", crate::models::NEW_TASK_MARK)
+        } else {
+            text
+        };
+        self.task_history = true;
         self.prepare_brain(BrainInput::Text(text), None);
     }
 
@@ -2054,8 +2061,13 @@ something else, the paused task is dropped: do only what they ask and never go b
                     self.resumed_from = Some(suspended);
                     words
                 }
+                // Local patch: see NEW_TASK_MARK.
+                None if !mid_task && self.task_history => {
+                    format!("{} {text}", crate::models::NEW_TASK_MARK)
+                }
                 None => text,
             };
+            self.task_history = true;
             self.prepare_brain(BrainInput::Text(text), reply);
             return;
         };
@@ -2087,9 +2099,13 @@ something else, the paused task is dropped: do only what they ask and never go b
         // Local patch: the pill shows the request without its speech label.
         self.hud_command = match &input {
             BrainInput::Text(text) => {
+                // Local patch: nor the new-task note.
+                let text = text
+                    .strip_prefix(crate::models::NEW_TASK_MARK)
+                    .map_or(text.as_str(), str::trim_start);
                 let shown = match text.trim_start().strip_prefix('[') {
-                    Some(rest) => rest.split_once(']').map_or(text.as_str(), |(_, rest)| rest),
-                    None => text.as_str(),
+                    Some(rest) => rest.split_once(']').map_or(text, |(_, rest)| rest),
+                    None => text,
                 };
                 Some(Arc::from(shown.trim()))
             }

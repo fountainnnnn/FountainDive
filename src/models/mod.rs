@@ -27,6 +27,25 @@ pub fn escalation_model() -> Option<String> {
 /// standing rules document it; the HUD shows nothing for it.
 pub const NOTHING_TO_DO: &str = "[skip]";
 
+/// Local patch: how OpenRouter picks among a model's providers.
+/// `default` applies when FOUNTAINDIVE_PROVIDER_SORT is unset; set it to
+/// latency, throughput, price or off. The send check sorts by latency by
+/// default (it is never cached, and some of its providers' "flex" tiers took
+/// 17 s); the brain keeps OpenRouter's own routing by default, because
+/// sorting by latency did not shorten its turns in our measurements.
+pub fn openrouter_provider(default: &str) -> Option<serde_json::Value> {
+    let sort = std::env::var("FOUNTAINDIVE_PROVIDER_SORT").unwrap_or_else(|_| default.into());
+    match sort.trim() {
+        sort @ ("latency" | "throughput" | "price") => Some(serde_json::json!({"sort": sort})),
+        _ => None,
+    }
+}
+
+/// Local patch: put before a request that starts a new task when the
+/// conversation already holds earlier ones, so the model treats them as
+/// finished (it went back to earlier tasks and redid them, once on real files).
+pub const NEW_TASK_MARK: &str = "[New request. Earlier requests in this conversation are finished: use them only as context, never redo or continue them unless this request asks to.]";
+
 pub mod aggregate;
 pub mod brain;
 pub mod catalog;

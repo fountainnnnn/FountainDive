@@ -61,6 +61,8 @@ pub struct Harness {
     pub brains: Mutex<Vec<(Ctx, UnboundedSender<BrainEvent>)>>,
     pub retired: Mutex<Vec<String>>,
     pub brain_inputs: Arc<Mutex<Vec<BrainInput>>>,
+    /// Local patch: request texts as sent, with any new-task note.
+    pub raw_texts: Arc<Mutex<Vec<String>>>,
     pub goals: Mutex<Vec<MotorGoal>>,
     pub motor_events: Mutex<Option<Vec<MotorEvent>>>,
     pub checks: Mutex<Vec<Check>>,
@@ -499,7 +501,21 @@ impl Brain for Harness {
         let (tx, rx) = mpsc::unbounded();
         self.brains.lock().unwrap().push((ctx, tx));
         let history = self.brain_inputs.clone();
+        let raw = self.raw_texts.clone();
         let record = input.filter_map(move |item| {
+            if let BrainInput::Text(text) = &item {
+                raw.lock().unwrap().push(text.clone());
+            }
+            // Local patch: the new-task note is checked by its own tests;
+            // the rest compare the request words themselves.
+            let item = match item {
+                BrainInput::Text(text) => BrainInput::Text(
+                    text.strip_prefix(NEW_TASK_MARK)
+                        .map(|rest| rest.trim_start().to_owned())
+                        .unwrap_or(text),
+                ),
+                other => other,
+            };
             history.lock().unwrap().push(item);
             futures::future::ready(None)
         });
