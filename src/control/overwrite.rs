@@ -207,7 +207,7 @@ fn without_heredocs(command: &str) -> String {
             if shown == end {
                 // An unquoted delimiter lets the shell run `$( )` and
                 // backticks inside the body: keep such a body in view.
-                if !*literal && lines.iter().any(|l| l.contains("$(") || l.contains('`')) {
+                if !*literal && lines.iter().any(|l| l.contains(['$', '`']) || l.ends_with('\\')) {
                     out.append(lines);
                 }
                 ending = None;
@@ -238,7 +238,12 @@ fn without_heredocs(command: &str) -> String {
                 }
                 None => match c {
                     // A comment: nothing after it on this line is shell.
-                    '#' if i == 0 || chars[i - 1].is_whitespace() || chars[i - 1] == ';' => break,
+                    '#' if i == 0
+                        || chars[i - 1].is_whitespace()
+                        || matches!(chars[i - 1], ';' | '|' | '&' | '(' | ')' | '<' | '>') =>
+                    {
+                        break;
+                    }
                     '\\' => i += 1,
                     '\'' | '"' => quote = Some(c),
                     '(' if chars.get(i + 1) == Some(&'(') => {
@@ -667,6 +672,8 @@ mod tests {
             "true # <<X\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
             "bash <<X\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
             "cat <<X\n$(cp ~/Desktop/notes.txt ~/Desktop/report.txt)\nX",
+            "cat <<X\n$\\\n(cp ~/Desktop/notes.txt ~/Desktop/report.txt)\nX",
+            "true &&# <<X\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
             "cat <<X-1\nhello\nX-1\ncp ~/Desktop/notes.txt ~/Desktop/report.txt",
             "cat <<X\nhello\n  X\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX\ncp ~/Desktop/notes.txt ~/Desktop/report.txt",
             "cat <<X\ncp ~/Desktop/notes.txt ~/Desktop/report.txt",
