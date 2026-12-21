@@ -279,13 +279,14 @@ fn without_heredocs(command: &str) -> String {
             // The same for `${`, `$[`, a second `<<`, and a line continuation on
             // this or any earlier line (the shell joins those lines, so the
             // opener is not what this line alone shows).
-            if line.contains('`')
-                || line.contains("$(")
-                || line.contains("${")
-                || line.contains("$[")
-                || line.contains("$'")
-                || line.contains("$\"")
-                || quote.is_some()
+            if out.iter().any(|l| {
+                l.contains('`')
+                    || l.contains("$(")
+                    || l.contains("${")
+                    || l.contains("$[")
+                    || l.contains("$'")
+                    || l.contains("$\"")
+            }) || quote.is_some()
                 || line.matches("<<").count() > 1
                 || out.iter().any(|l| l.ends_with('\\'))
             {
@@ -318,6 +319,11 @@ fn without_heredocs(command: &str) -> String {
 pub(super) fn shell_overwrites(command: &str, since: Option<SystemTime>, home: &Path) -> Option<String> {
     let command = &without_heredocs(command);
     let unknown = |what: &str| Some(format!("cannot tell from the command what {what} would replace"));
+    // Local patch: `$'...'` quoting has its own escape rules that the word
+    // splitting below does not model; a command using it is not read here.
+    if command.contains("$'") {
+        return unknown("a command with $'...' quoting");
+    }
     let mut cwd: Option<PathBuf> = Some(home.to_path_buf());
     let tokens = tokens(command);
     for simple in tokens.split(|t| *t == Token::Sep) {
@@ -700,6 +706,7 @@ mod tests {
             "cat <<X \\\n| sh\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
             "echo ${a:-<<X}\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
             "echo $[1<<X]\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
+            "echo $'a\\'b'\ncat <<X\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
             "echo $'a\\'' <<X 'b\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX\n'",
             "echo `true`# <<X\ncp ~/Desktop/notes.txt ~/Desktop/report.txt\nX",
             "cat <<X-1\nhello\nX-1\ncp ~/Desktop/notes.txt ~/Desktop/report.txt",
