@@ -130,6 +130,12 @@ pub(super) struct Owner {
     pub(super) step_effect: Option<ActionEffect>,
     /// Local patch: a model step acted on the desktop since the last task check.
     pub(super) acted_since_check: bool,
+    /// Local patch: the last step's own result confirmed it: a script that
+    /// succeeded, or an action whose screen changed and settled.
+    pub(super) step_sure: bool,
+    pub(super) last_step_sure: bool,
+    /// Local patch: the user added to or corrected this task while it ran.
+    pub(super) steered_in_task: bool,
     pending: Option<Pending>,
     active_command: Option<ToolCall>,
     hud_command: Option<Arc<str>>,
@@ -354,6 +360,9 @@ impl Owner {
             repeat_reason: gate::REPEAT_REASON,
             step_effect: None,
             acted_since_check: false,
+            step_sure: false,
+            last_step_sure: false,
+            steered_in_task: false,
             pending: None,
             active_command: None,
             hud_command: None,
@@ -1837,6 +1846,9 @@ impl Owner {
     /// effect, and let the repeat guard know whether the screen changed.
     fn note_step_effect(&mut self, effect: settle::StepEffect) {
         self.acted_since_check = true;
+        // Local patch: scripts are judged by their own exit status; screen
+        // actions by a change that settled.
+        self.step_sure = !effect.judged || (effect.changed && !effect.still_changing);
         let note = if effect.judged {
             self.repeats.record(effect.changed)
         } else {
@@ -1920,6 +1932,16 @@ impl Owner {
             overheard: (self.overheard_turn || self.media_turn) && reply.tool.is_some(),
             auth_dialog: reply.tool.is_some() && admission::auth_dialog(self.last.as_ref()),
             media_turn: self.media_turn && reply.tool.is_some(),
+            ai_prompt_trusted: !self.media_turn
+                && (!self.overheard_turn
+                    || matches!(
+                        self.command_origin,
+                        Some(CommandOrigin::Cli | CommandOrigin::Tui | CommandOrigin::LocalText)
+                    )),
+            task_since: self
+                .objective
+                .as_ref()
+                .and_then(|(at, _)| std::time::SystemTime::now().checked_sub(at.elapsed())),
         };
         if gate::types_text(&update) {
             self.typed_in_task = true;

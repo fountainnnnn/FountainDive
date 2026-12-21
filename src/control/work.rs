@@ -669,6 +669,16 @@ impl Work {
                             // Local patch: reading changes nothing on screen.
                             self.settle = None;
                         }
+                        // Local patch: never put a "wants to control" prompt
+                        // in front of the user mid-task.
+                        if let Some(reason) = self.wait(async {
+                            Ok::<_, ControlError>(super::automation::blocked(name, &target).await)
+                        })
+                        .await?
+                        {
+                            self.settle = None;
+                            return Ok(ResultMsg::Failed(reason));
+                        }
                         let (ok, output) = self.wait(native::script(name, &target)).await?;
                         tracing::debug!(intent = name, ok, chars = output.len(), "script finished");
                         return Ok(if ok {

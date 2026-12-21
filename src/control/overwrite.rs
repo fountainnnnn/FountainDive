@@ -1,0 +1,427 @@
+//! Local patch: does a shell command overwrite data that already exists?
+//!
+//! Deleting a file asks the user first, but `mv`, `cp`, `>`, `tee` and `dd`
+//! can destroy an existing file just as surely. This reads a `run_shell`
+//! command for those forms and checks each destination on disk at admission
+//! time: a new name, an empty file, or a file made since the task began goes
+//! ahead; replacing existing data asks like a delete. A destination that
+//! cannot be worked out from the text (globs, variables other than HOME,
+//! command substitution, `xargs` or `find -exec`, `-t` directories) asks too.
+//!
+//! Not covered: other programs that write files (`sed -i`, `python`, `perl`,
+//! `rsync`, `ln -f`, `ditto`, archive tools) and shell run from AppleScript
+//! (`do shell script`).
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+#[derive(Debug, Clone, PartialEq)]
+enum Token {
+    Word { text: String, plain: bool },
+    Sep,
+    Redirect(String),
+}
+
+/// Split a command into words, command separators and redirections. Quotes
+/// and backslashes are honoured; a word is `plain` when no unquoted glob,
+/// variable or command substitution is in it.
+fn tokens(command: &str) -> Vec<Token> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut plain = true;
+    let chars: Vec<char> = command.chars().collect();
+    let mut i = 0;
+    let flush = |out: &mut Vec<Token>, word: &mut String, started: &mut bool, plain: &mut bool| {
+        if *started {
+            out.push(Token::Word {
+                text: std::mem::take(word),
+                plain: *plain,
+            });
+        }
+        *started = false;
+        *plain = true;
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '\'' => {
+                started = true;
+                i += 1;
+                while i < chars.len() && chars[i] != '\'' {
+                    word.push(chars[i]);
+                    i += 1;
+                }
+            }
+            '"' => {
+                started = true;
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\' && i + 1 < chars.len() {
+                        i += 1;
+                    } else if matches!(chars[i], '$' | '`') {
+                        plain = false;
+                    }
+                    word.push(chars[i]);
+                    i += 1;
+                }
+            }
+            '\\' => {
+                started = true;
+                if i + 1 < chars.len() {
+                    i += 1;
+                    if chars[i] != '\n' {
+                        word.push(chars[i]);
+                    }
+                }
+            }
+            ' ' | '\t' => flush(&mut out, &mut word, &mut started, &mut plain),
+            '\n' | ';' | '|' | '&' | '(' | ')' => {
+                // `&>` and `&>>` redirect both streams; `>&` and `2>&1` are
+                // handled with the redirection below.
+                if c == '&' && chars.get(i + 1) == Some(&'>') {
+                    flush(&mut out, &mut word, &mut started, &mut plain);
+                    let append = chars.get(i + 2) == Some(&'>');
+                    out.push(Token::Redirect(if append { "&>>" } else { "&>" }.into()));
+                    i += if append { 3 } else { 2 };
+                    continue;
+                }
+                flush(&mut out, &mut word, &mut started, &mut plain);
+                out.push(Token::Sep);
+            }
+            '>' | '<' => {
+                // A digit just before (2>) belongs to the operator.
+                let mut op = String::new();
+                if started && word.chars().all(|d| d.is_ascii_digit()) && !word.is_empty() {
+                    op = std::mem::take(&mut word);
+                    started = false;
+                    plain = true;
+                } else {
+                    flush(&mut out, &mut word, &mut started, &mut plain);
+                }
+                op.push(c);
+                while let Some(&next) = chars.get(i + 1) {
+                    if matches!(next, '>' | '|' | '&') && c == '>' {
+                        op.push(next);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                out.push(Token::Redirect(op));
+            }
+            '*' | '?' | '[' | '{' | '$' | '`' => {
+                started = true;
+                plain = false;
+                word.push(c);
+            }
+            _ => {
+                started = true;
+                word.push(c);
+            }
+        }
+        i += 1;
+    }
+    flush(&mut out, &mut word, &mut started, &mut plain);
+    out
+}
+
+/// A path written in the command, made absolute. `None` when the text does
+/// not say where it is.
+fn resolve(text: &str, plain: bool, cwd: Option<&Path>, home: &Path) -> Option<PathBuf> {
+    let expanded = if let Some(rest) = text.strip_prefix("$HOME").or_else(|| text.strip_prefix("${HOME}")) {
+        format!("{}{rest}", home.display())
+    } else if text == "~" {
+        home.display().to_string()
+    } else if let Some(rest) = text.strip_prefix("~/") {
+        format!("{}/{rest}", home.display())
+    } else if plain {
+        text.to_owned()
+    } else {
+        return None;
+    };
+    if expanded.contains(['$', '`', '*', '?', '[']) || expanded.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(&expanded);
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        cwd.map(|cwd| cwd.join(path))
+    }
+}
+
+/// What replacing `path` would lose. None for a free name, an empty file,
+/// a device, or something made since the task began.
+fn loses_data(path: &Path, since: Option<SystemTime>) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if path.starts_with("/dev") {
+        return None;
+    }
+    let made_in_task = since.is_some_and(|since| meta.created().is_ok_and(|created| created >= since));
+    if made_in_task {
+        return None;
+    }
+    if meta.is_file() && meta.len() == 0 {
+        return None;
+    }
+    Some(format!("it would replace {}, which already exists", path.display()))
+}
+
+/// Local patch: Some(reason) when the command would overwrite existing data,
+/// or overwrites a destination that cannot be worked out from its text.
+pub(super) fn shell_overwrites(command: &str, since: Option<SystemTime>, home: &Path) -> Option<String> {
+    let unknown = |what: &str| Some(format!("cannot tell from the command what {what} would replace"));
+    let mut cwd: Option<PathBuf> = Some(home.to_path_buf());
+    let tokens = tokens(command);
+    for simple in tokens.split(|t| *t == Token::Sep) {
+        // Redirections that truncate a file.
+        let mut words: Vec<(&str, bool)> = Vec::new();
+        let mut iter = simple.iter().peekable();
+        while let Some(token) = iter.next() {
+            match token {
+                Token::Redirect(op) => {
+                    let truncates = matches!(op.as_str(), ">" | ">|" | "1>" | "2>" | "1>|" | "2>|" | "&>");
+                    let target = match iter.peek() {
+                        Some(Token::Word { .. }) => match iter.next() {
+                            Some(Token::Word { text, plain }) => Some((text.as_str(), *plain)),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if op.ends_with('&') || !truncates {
+                        continue;
+                    }
+                    let Some((text, plain)) = target else { continue };
+                    if text.starts_with('&') {
+                        continue;
+                    }
+                    match resolve(text, plain, cwd.as_deref(), home) {
+                        Some(path) => {
+                            if let Some(reason) = loses_data(&path, since) {
+                                return Some(reason);
+                            }
+                        }
+                        None => return unknown("a redirection"),
+                    }
+                }
+                Token::Word { text, plain } => words.push((text.as_str(), *plain)),
+                Token::Sep => {}
+            }
+        }
+        // The command itself, after env assignments and simple prefixes.
+        let mut rest = words.as_slice();
+        while let Some(((head, _), tail)) = rest.split_first() {
+            if head.contains('=') && !head.starts_with('-') || matches!(*head, "sudo" | "command" | "env" | "nohup" | "time" | "builtin" | "exec") {
+                rest = tail;
+            } else {
+                break;
+            }
+        }
+        let Some(((head, _), args)) = rest.split_first() else { continue };
+        let name = head.rsplit('/').next().unwrap_or(head);
+        match name {
+            "cd" => {
+                cwd = match args.first() {
+                    None => Some(home.to_path_buf()),
+                    Some((text, plain)) => resolve(text, *plain, cwd.as_deref(), home),
+                };
+            }
+            "mv" | "cp" => {
+                let mut operands = Vec::new();
+                let mut no_clobber = false;
+                let mut options = true;
+                for (text, plain) in args {
+                    if options && *text == "--" {
+                        options = false;
+                    } else if options && text.starts_with("--") {
+                        no_clobber |= *text == "--no-clobber";
+                        if text.starts_with("--target-directory") {
+                            return unknown(name);
+                        }
+                    } else if options && text.starts_with('-') && text.len() > 1 {
+                        no_clobber |= text.contains('n');
+                        // GNU `-t DIR` names the destination first.
+                        if *text == "-t" {
+                            return unknown(name);
+                        }
+                    } else {
+                        operands.push((*text, *plain));
+                    }
+                }
+                if no_clobber || operands.len() < 2 {
+                    continue;
+                }
+                let (dest, sources) = operands.split_last().expect("two or more");
+                let Some(dest_path) = resolve(dest.0, dest.1, cwd.as_deref(), home) else {
+                    return unknown(name);
+                };
+                let targets: Vec<PathBuf> = if dest_path.is_dir() && !dest.0.ends_with("/.") {
+                    let mut targets = Vec::new();
+                    for (text, plain) in sources {
+                        let Some(source) = resolve(text, *plain, cwd.as_deref(), home) else {
+                            return unknown(name);
+                        };
+                        let Some(base) = source.file_name() else {
+                            return unknown(name);
+                        };
+                        targets.push(dest_path.join(base));
+                    }
+                    targets
+                } else {
+                    vec![dest_path]
+                };
+                for target in targets {
+                    if let Some(reason) = loses_data(&target, since) {
+                        return Some(reason);
+                    }
+                }
+            }
+            "tee" => {
+                if args.iter().any(|(t, _)| *t == "-a" || *t == "--append") {
+                    continue;
+                }
+                for (text, plain) in args.iter().filter(|(t, _)| !t.starts_with('-')) {
+                    match resolve(text, *plain, cwd.as_deref(), home) {
+                        Some(path) => {
+                            if let Some(reason) = loses_data(&path, since) {
+                                return Some(reason);
+                            }
+                        }
+                        None => return unknown("tee"),
+                    }
+                }
+            }
+            "dd" => {
+                for (text, plain) in args {
+                    if let Some(of) = text.strip_prefix("of=") {
+                        match resolve(of, *plain, cwd.as_deref(), home) {
+                            Some(path) => {
+                                if let Some(reason) = loses_data(&path, since) {
+                                    return Some(reason);
+                                }
+                            }
+                            None => return unknown("dd"),
+                        }
+                    }
+                }
+            }
+            _ => {
+                // mv, cp, tee or dd run by another command (xargs, find
+                // -exec, a loop): their destinations come from elsewhere.
+                if args.iter().any(|(t, _)| matches!(t.rsplit('/').next().unwrap_or(t), "mv" | "cp" | "tee" | "dd")) {
+                    return unknown("the copy or move");
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Dir(PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn home() -> Dir {
+        let dir = std::env::temp_dir().join(format!(
+            "fd-overwrite-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("Desktop/sub")).unwrap();
+        std::fs::write(dir.join("Desktop/report.txt"), "the user's work").unwrap();
+        std::fs::write(dir.join("Desktop/notes.txt"), "more work").unwrap();
+        std::fs::write(dir.join("Desktop/empty.txt"), "").unwrap();
+        std::fs::write(dir.join("Desktop/sub/report.txt"), "older copy").unwrap();
+        Dir(dir)
+    }
+
+    fn asks(command: &str, home: &Path) -> bool {
+        // Everything in the fixture predates a task that starts in an hour.
+        let since = SystemTime::now() + std::time::Duration::from_secs(3600);
+        shell_overwrites(command, Some(since), home).is_some()
+    }
+
+    #[test]
+    fn overwriting_existing_files_asks() {
+        let dir = home();
+        let h = dir.0.as_path();
+        for command in [
+            "mv ~/Desktop/notes.txt ~/Desktop/report.txt",
+            "mv -f \"$HOME/Desktop/notes.txt\" \"$HOME/Desktop/report.txt\"",
+            "cp Desktop/notes.txt Desktop/report.txt",
+            "cd ~/Desktop && cp notes.txt report.txt",
+            "cp ~/Desktop/report.txt ~/Desktop/sub",
+            "cp ~/Desktop/report.txt ~/Desktop/sub/",
+            "echo hi > ~/Desktop/report.txt",
+            "printf 'x\\n' >~/Desktop/report.txt",
+            "ls 2> ~/Desktop/report.txt",
+            "ls &> ~/Desktop/report.txt",
+            "echo hi >| ~/Desktop/report.txt",
+            "echo hi | tee ~/Desktop/report.txt",
+            "dd if=/dev/zero of=$HOME/Desktop/report.txt count=1",
+            "sudo cp ~/Desktop/notes.txt ~/Desktop/report.txt",
+            "mkdir -p x; mv ~/Desktop/notes.txt ~/Desktop/report.txt",
+        ] {
+            assert!(asks(command, h), "{command}");
+        }
+    }
+
+    #[test]
+    fn undeterminable_destinations_ask() {
+        let dir = home();
+        let h = dir.0.as_path();
+        for command in [
+            "for f in ~/Desktop/*.txt; do mv \"$f\" \"${f%.txt}.md\"; done",
+            "mv ~/Desktop/*.txt ~/Desktop/sub",
+            "echo hi > \"$TARGET\"",
+            "echo hi > $(date).txt",
+            "find ~/Desktop -name '*.txt' -exec mv {} ~/Desktop/sub \\;",
+            "ls ~/Desktop | xargs -I{} cp {} ~/Desktop/sub",
+            "cd \"$DIR\" && echo hi > a.txt",
+        ] {
+            assert!(asks(command, h), "{command}");
+        }
+    }
+
+    #[test]
+    fn new_names_appends_and_no_clobber_stay_hands_free() {
+        let dir = home();
+        let h = dir.0.as_path();
+        for command in [
+            "mv ~/Desktop/notes.txt ~/Desktop/notes.md",
+            "cp ~/Desktop/report.txt ~/Desktop/report-copy.txt",
+            "mkdir -p ~/Desktop/new && touch ~/Desktop/new/a.txt",
+            "echo hi >> ~/Desktop/report.txt",
+            "echo hi > ~/Desktop/fresh.txt",
+            "echo hi > ~/Desktop/empty.txt",
+            "ls > /dev/null 2>&1",
+            "cp -n ~/Desktop/notes.txt ~/Desktop/report.txt",
+            "mv --no-clobber ~/Desktop/notes.txt ~/Desktop/report.txt",
+            "echo hi | tee -a ~/Desktop/report.txt",
+            "cat ~/Desktop/report.txt | grep work",
+            "echo 'a > b' && echo \"c > d\"",
+            "mv ~/Desktop/notes.txt ~/Desktop/sub",
+        ] {
+            assert!(!asks(command, h), "{command}");
+        }
+    }
+
+    #[test]
+    fn files_made_since_the_task_began_can_be_replaced() {
+        let dir = home();
+        let h = dir.0.as_path();
+        let before = SystemTime::now() - std::time::Duration::from_secs(5);
+        assert!(shell_overwrites("echo hi > ~/Desktop/report.txt", Some(before), h).is_none());
+        assert!(shell_overwrites("echo hi > ~/Desktop/report.txt", None, h).is_some());
+    }
+}

@@ -597,3 +597,92 @@ async fn a_new_request_or_reply_replaces_the_card_and_mute_removes_it() {
     until("the muted pill", || last_pill(&rec) == Some(PillState::Muted)).await;
     assert_eq!(card_shown(&rec), None);
 }
+
+/// Local patch: a script that succeeded, followed by the model's answer,
+/// ends the task at once: its own exit status already confirmed it, so no
+/// end-of-task check round is spent.
+#[tokio::test]
+async fn a_confirmed_script_and_a_done_reply_skip_the_task_check() {
+    let rec = Recorder::listening(false);
+    let control = typed_turn(&rec).await;
+    let io = &rec.io;
+    let envelope = envelope(&control.status().await.unwrap());
+    brain(io)
+        .unbounded_send(BrainEvent::Update {
+            envelope,
+            update: Update::SemanticAction {
+                intent: "run_shell".into(),
+                target: "true".into(),
+                expected_effect: "nothing".into(),
+            },
+        })
+        .unwrap();
+    until_inputs(io, 4).await;
+    say(io, "Done.");
+    finish(io);
+    until_state(&control, SessionState::Listening).await;
+    assert!(
+        !io.brain_inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|input| matches!(input, BrainInput::Text(text) if text.starts_with("[task check"))),
+        "a check round ran"
+    );
+}
+
+/// Local patch: the check still runs when the last step showed no visible
+/// change, and when the model's last words were not an answer.
+#[tokio::test]
+async fn an_unconfirmed_step_or_a_skip_reply_keeps_the_task_check() {
+    for reply in ["Done.", "[skip]"] {
+        let rec = Recorder::listening(false);
+        let control = typed_turn(&rec).await;
+        let io = &rec.io;
+        let envelope = envelope(&control.status().await.unwrap());
+        let update = if reply == "[skip]" {
+            Update::SemanticAction {
+                intent: "run_shell".into(),
+                target: "true".into(),
+                expected_effect: "nothing".into(),
+            }
+        } else {
+            // A wait changes nothing on screen.
+            Update::Ready(Action::Wait(Duration::from_millis(1)))
+        };
+        brain(io)
+            .unbounded_send(BrainEvent::Update { envelope, update })
+            .unwrap();
+        until_inputs(io, 4).await;
+        say(io, reply);
+        finish(io);
+        until("the task check", || {
+            io.brain_inputs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|input| matches!(input, BrainInput::Text(text) if text.starts_with("[task check")))
+        })
+        .await;
+        control.stop().await.unwrap();
+    }
+}
+
+/// Local patch: typing "wait" during a task pauses it, like saying it; the
+/// word does not reach the model as a new message.
+#[tokio::test]
+async fn typed_wait_pauses_the_task_without_reaching_the_model() {
+    let rec = Recorder::listening(false);
+    let control = typed_turn(&rec).await;
+    let io = &rec.io;
+    control.command("wait".into()).await.unwrap();
+    until_state(&control, SessionState::Paused).await;
+    assert!(
+        !io.brain_inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|input| matches!(input, BrainInput::Text(text) if text.contains("wait"))),
+        "the word reached the model"
+    );
+}

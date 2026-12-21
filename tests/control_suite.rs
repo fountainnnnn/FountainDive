@@ -7931,3 +7931,34 @@ async fn a_possible_wake_during_media_makes_later_steps_of_a_users_task_ask() {
     assert_eq!(io.applied.lock().unwrap().len(), 1);
     control.stop().await.unwrap();
 }
+
+/// Local patch: a shell command that would replace a file that already
+/// holds data asks like a delete; writing a new file does not.
+#[tokio::test]
+async fn shell_commands_that_replace_existing_files_ask_first() {
+    let dir = std::env::temp_dir().join(format!("fd-overwrite-suite-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let kept = dir.join("kept.txt");
+    std::fs::write(&kept, "the user's notes").unwrap();
+    let path = |name: &str| dir.join(name).display().to_string();
+    for command in [
+        format!("echo hi > '{}'", path("kept.txt")),
+        format!("cp '{}' '{}'", path("other.txt"), path("kept.txt")),
+        format!("mv '{}' '{}'", path("other.txt"), path("kept.txt")),
+    ] {
+        let io = Arc::new(Harness::default());
+        let control = io.start().await;
+        review(&control, semantic("run_shell", &command)).await;
+        control.stop().await.unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "the user's notes");
+    let io = Arc::new(Harness::default());
+    let control = start_responsive(&io).await;
+    let fresh = path("fresh.txt");
+    submit(&control, semantic("run_shell", &format!("echo hi > '{fresh}'")))
+        .await
+        .unwrap();
+    assert_ne!(control.status().await.unwrap().state, SessionState::Reviewing);
+    assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "hi\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}

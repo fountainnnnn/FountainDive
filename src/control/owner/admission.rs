@@ -87,6 +87,14 @@ pub(super) struct SafetyAdmission {
     /// played sound started or reached this turn: every step that acts on
     /// the desktop asks first; looking and answering stay free.
     pub media_turn: bool,
+    /// Local patch: when the current task began. Files made since then may
+    /// be replaced by a shell command without asking.
+    pub task_since: Option<std::time::SystemTime>,
+    /// Local patch: the task was started by the user's own typed words (or a
+    /// trusted turn): a prompt typed into an AI assistant stays hands-free
+    /// even if speech overheard later reached the model. Sends to people,
+    /// sign-in dialogs and the media rule still follow `overheard`.
+    pub ai_prompt_trusted: bool,
 }
 
 /// Local patch: system processes whose windows are authentication or
@@ -218,6 +226,28 @@ async fn strokes_touch_gated_control(update: &Update, work: &mut Work) -> bool {
 }
 
 impl SafetyAdmission {
+    /// Local patch: a shell command that would replace a file that existed
+    /// before this task (mv or cp onto it, `>`, tee, dd) asks like a delete.
+    /// The destination is looked at on disk now; see control::overwrite.
+    fn overwrites_existing_data(&self, update: &Update) -> bool {
+        let Update::SemanticAction { intent, target, .. } = update else {
+            return false;
+        };
+        if !intent.eq_ignore_ascii_case("run_shell") {
+            return false;
+        }
+        let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+            return true;
+        };
+        match crate::control::overwrite::shell_overwrites(target, self.task_since, &home) {
+            Some(reason) => {
+                tracing::warn!(%reason, "confirmation: shell command replaces existing data");
+                true
+            }
+            None => false,
+        }
+    }
+
     pub async fn decide(
         &self,
         update: &Update,
@@ -265,7 +295,9 @@ impl SafetyAdmission {
         // Local patch: a freehand stroke presses and releases the button. A
         // press or release on a control whose label would need confirmation
         // as a click (Send, Delete...) needs the same confirmation.
-        let review = gate::requires_review(update) || strokes_touch_gated_control(update, work).await;
+        let review = gate::requires_review(update)
+            || strokes_touch_gated_control(update, work).await
+            || self.overwrites_existing_data(update);
         let floor = if mode == ExecutionMode::StepConfirm
             || auth
             || (self.media_turn && acts_beyond_looking(update))
@@ -281,13 +313,20 @@ impl SafetyAdmission {
             // or submits a form, in any app or website. Other reasons to ask
             // (a destructive command, emptying the Trash) still apply.
             let other = review && !gate::presses_return(update);
-            let frame = work.capture(work.capture_request.clone()).await?.frame;
+            let observation = work.capture(work.capture_request.clone()).await?;
+            // Local patch: name the app and window too; from the picture
+            // alone the judge took a prompt in an AI app for a message.
+            let place = observation
+                .active_window
+                .as_ref()
+                .map(|w| format!(" (in the app \"{}\", window \"{}\")", w.app.as_deref().unwrap_or("?"), w.title))
+                .unwrap_or_default();
             other
                 || super::send_judge::sends_or_submits(
                     &model,
-                    &frame,
-                    &gate::describe(update),
-                    !self.overheard,
+                    &observation.frame,
+                    &format!("{}{place}", gate::describe(update)),
+                    self.ai_prompt_trusted,
                 )
                 .await
         } else if review {

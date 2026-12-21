@@ -962,12 +962,18 @@ async fn request_score(text: &str, conversation: &str) -> Option<f64> {
 }
 
 /// Local patch: what the model is asked when it thinks a task is finished.
+// Local patch: scoped to the current task (it went back to earlier, finished
+// tasks and redid them).
 // Local patch: a task whose last reply was a status or a [skip] to overheard
 // speech ended without telling the user anything; the check now asks for it.
 const TASK_CHECK: &str = "[task check, not from the user] This is the screen now. Is everything the \
 user asked for in this task fully and correctly done, including anything they added or corrected while \
-you worked? Judge the result, not the route: if you finished it in another app because the named app \
-could not do it (and you say so), or within near-enough precision, that counts as done. If anything is missing or wrong, \
+you worked? Only this task counts: requests from earlier in the conversation were separate tasks that are \
+over; never check, redo or continue them, even if their results are no longer on screen or on disk. Judge \
+the result, not the route: if you finished it in another app because the named app \
+could not do it (and you say so), or within near-enough precision, that counts as done. If later words \
+replaced the earlier request or moved on to something else, only the later words count: never go back to \
+finish what the user dropped. If anything is missing or wrong, \
 fix it now with your tools. If it is all done and your last message to the user already gave the \
 result, reply only: [skip]. If it did not (it was a status, or [skip] to something overheard), \
 reply now with Done or the answer in one or two short sentences.";
@@ -1324,6 +1330,8 @@ impl Owner {
         self.taken_over = false;
         self.task_steps = 0;
         self.typed_in_task = false;
+        self.steered_in_task = false;
+        self.last_step_sure = false;
         if crate::models::ESCALATED.swap(false, std::sync::atomic::Ordering::Relaxed) {
             tracing::info!("New task: back to the everyday model");
         }
@@ -1445,6 +1453,7 @@ impl Owner {
         self.interjected = true;
         self.owed.push(text);
         self.check_rounds = 0;
+        self.steered_in_task = true;
     }
 
     /// Local patch: every utterance that may be for Dive ends here, whatever
@@ -1831,6 +1840,52 @@ impl Owner {
         text: String,
         reply: Option<CommandReply>,
     ) {
+        // Local patch: typed "wait", "pause", "stop" or "cancel" during a task
+        // do what the same word said aloud does (they used to reach the model
+        // as a new message, which cancelled the step and started a new turn).
+        if !matches!(origin, CommandOrigin::CommittedSpeech | CommandOrigin::ProvisionalSpeech)
+            && matches!(self.status.state, Running | Reviewing)
+            && let Some(word) = stop_word(&text)
+        {
+            match word {
+                StopWord::Wait => {
+                    tracing::warn!("Pause cause: the user typed wait");
+                    self.pause_why = Some(Some(super::session::Suspension::new(
+                        "the user said to wait",
+                        false,
+                    )));
+                    let _ = self.interrupt(Paused).await;
+                }
+                StopWord::Cancel => {
+                    tracing::warn!("Pause cause: the user typed cancel");
+                    self.pause_why = Some(None);
+                    let _ = self.interrupt(Paused).await;
+                }
+                StopWord::Stop => {
+                    let microphone = self.speech.take();
+                    if self.interrupt(Listening).await.is_ok() {
+                        self.speech = microphone;
+                    }
+                }
+            }
+            if let Some(reply) = reply {
+                match reply {
+                    CommandReply::Accepted(tx) => {
+                        let _ = tx.send(Ok(()));
+                    }
+                    CommandReply::Terminal(tx) => {
+                        let _ = tx.send(Ok(CommandOutcome::Cancelled));
+                    }
+                }
+            }
+            return;
+        }
+        // Local patch: words that arrive while a task runs or is paused add
+        // to it: the request it began with is kept for the end-of-task check,
+        // with the later words after it.
+        let mid_task = matches!(self.status.state, Running | Reviewing)
+            || (self.status.state == Paused && self.suspended.is_some());
+        let earlier = mid_task.then(|| self.objective.clone()).flatten();
         // Local patch: a new instruction after a pause or stop is the user
         // handing control back, so start it instead of rejecting it.
         if matches!(self.status.state, Paused | Terminated) && self.require_monitor().is_ok() {
@@ -1876,6 +1931,15 @@ impl Owner {
             return;
         }
         self.begin_task(&text);
+        if let Some((started, first)) = earlier
+            && self.objective.is_some()
+        {
+            self.objective = Some((
+                started,
+                format!("{first}\" and then, while you worked: \"{}", text.trim()),
+            ));
+            self.steered_in_task = true;
+        }
         if let Some(intent) = RememberIntent::parse(&text) {
             let temporary = origin == CommandOrigin::CommittedSpeech
                 && self.voice_grant.is_none()
@@ -2280,9 +2344,22 @@ and what the user is doing now say] {text}",
                     | ResultMsg::Block(BlockOutcome::Completed {
                         completed_steps: 1..,
                     }),
-                ) => self.command_acted = true,
+                ) => {
+                    self.command_acted = true;
+                    // Local patch: an unverified or failed step never counts.
+                    self.last_step_sure = self.step_sure;
+                }
                 _ => self.record_outcome(CommandOutcome::Failed),
             }
+            if !matches!(
+                &result,
+                Ok(ResultMsg::Verified(Evidence { verdict: Verdict::Confirmed { .. }, .. })
+                    | ResultMsg::Executed { .. }
+                    | ResultMsg::Block(BlockOutcome::Completed { completed_steps: 1.. }))
+            ) {
+                self.last_step_sure = false;
+            }
+            self.step_sure = false;
         }
         if let Ok(ResultMsg::Executed { timings, .. }) = &mut result {
             timings.queued = reply.queued;
@@ -2650,7 +2727,20 @@ and what the user is doing now say] {text}",
                 // Local patch: a further round only after the model changed
                 // something in the previous one; looking and saying Done again
                 // cost a whole model round trip for nothing.
+                // Local patch: no check round when the last step's own result
+                // already confirmed it (a script that succeeded, a change that
+                // settled), the model told the user the result, and nobody
+                // steered the task while it ran. A step with no visible
+                // change, an unverified one, a [skip] or a correction keeps it.
+                let confirmed = self.check_rounds == 0
+                    && self.last_step_sure
+                    && self.said_something
+                    && !self.steered_in_task;
+                if confirmed && self.command_acted {
+                    tracing::debug!("task check skipped: the last step confirmed its effect");
+                }
                 if self.command_acted
+                    && !confirmed
                     && (self.check_rounds == 0 || self.acted_since_check)
                     && !self.interpreting
                     // Local patch: after the user stepped in, they may have

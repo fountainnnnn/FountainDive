@@ -10,6 +10,8 @@ use tokio::{
 };
 
 pub mod block;
+// Local patch: Automation permission checked before scripting another app.
+mod automation;
 mod canvas;
 pub mod claim;
 mod element;
@@ -19,6 +21,8 @@ mod instant;
 mod motion;
 mod native;
 mod owner;
+// Local patch: shell commands that would replace existing files.
+mod overwrite;
 mod settle;
 pub mod stream;
 pub mod validation;
