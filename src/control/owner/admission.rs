@@ -90,10 +90,8 @@ pub(super) struct SafetyAdmission {
     /// Local patch: when the current task began. Files made since then may
     /// be replaced by a shell command without asking.
     pub task_since: Option<std::time::SystemTime>,
-    /// Local patch: the task was started by the user's own typed words (or a
-    /// trusted turn): a prompt typed into an AI assistant stays hands-free
-    /// even if speech overheard later reached the model. Sends to people,
-    /// sign-in dialogs and the media rule still follow `overheard`.
+    /// Local patch: no overheard words and no possible media wake steer this
+    /// turn, so a prompt typed into an AI assistant is not a send.
     pub ai_prompt_trusted: bool,
 }
 
@@ -314,19 +312,20 @@ impl SafetyAdmission {
             // (a destructive command, emptying the Trash) still apply.
             let other = review && !gate::presses_return(update);
             let observation = work.capture(work.capture_request.clone()).await?;
-            // Local patch: name the app and window too; from the picture
-            // alone the judge took a prompt in an AI app for a message.
+            // Local patch: the app in front, and its window title as marked
+            // untrusted data; from the picture alone the judge took a prompt
+            // in an AI app for a message.
             let place = observation
                 .active_window
                 .as_ref()
-                .map(|w| format!(" (in the app \"{}\", window \"{}\")", w.app.as_deref().unwrap_or("?"), w.title))
-                .unwrap_or_default();
+                .map(|w| (w.app.clone().unwrap_or_default(), w.title.clone()));
             other
                 || super::send_judge::sends_or_submits(
                     &model,
                     &observation.frame,
-                    &format!("{}{place}", gate::describe(update)),
+                    &gate::describe(update),
                     self.ai_prompt_trusted,
+                    place.as_ref().map(|(app, title)| (app.as_str(), title.as_str())),
                 )
                 .await
         } else if review {

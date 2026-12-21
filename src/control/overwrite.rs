@@ -134,6 +134,9 @@ fn resolve(text: &str, plain: bool, cwd: Option<&Path>, home: &Path) -> Option<P
         home.display().to_string()
     } else if let Some(rest) = text.strip_prefix("~/") {
         format!("{}/{rest}", home.display())
+    } else if text.starts_with('~') {
+        // ~user/...: another user's home, not worked out here.
+        return None;
     } else if plain {
         text.to_owned()
     } else {
@@ -153,8 +156,26 @@ fn resolve(text: &str, plain: bool, cwd: Option<&Path>, home: &Path) -> Option<P
 /// What replacing `path` would lose. None for a free name, an empty file,
 /// a device, or something made since the task began.
 fn loses_data(path: &Path, since: Option<SystemTime>) -> Option<String> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if path.starts_with("/dev") {
+    use std::os::unix::fs::FileTypeExt;
+    // Local patch: judge the real file. Symlinks are followed (writing
+    // through one replaces its target), and a path that does not exist yet
+    // is judged by its canonical parent, so `..` or a linked folder cannot
+    // disguise where it lands.
+    let real = match std::fs::canonicalize(path) {
+        Ok(real) => real,
+        Err(_) => {
+            let parent = path.parent()?;
+            let name = path.file_name()?;
+            let real = std::fs::canonicalize(parent).ok()?.join(name);
+            // Still nothing there (or a link to nothing): a new file.
+            if std::fs::metadata(&real).is_err() {
+                return None;
+            }
+            real
+        }
+    };
+    let meta = std::fs::metadata(&real).ok()?;
+    if meta.file_type().is_char_device() || meta.file_type().is_block_device() {
         return None;
     }
     let made_in_task = since.is_some_and(|since| meta.created().is_ok_and(|created| created >= since));
@@ -164,7 +185,7 @@ fn loses_data(path: &Path, since: Option<SystemTime>) -> Option<String> {
     if meta.is_file() && meta.len() == 0 {
         return None;
     }
-    Some(format!("it would replace {}, which already exists", path.display()))
+    Some(format!("it would replace {}, which already exists", real.display()))
 }
 
 /// Local patch: Some(reason) when the command would overwrite existing data,
@@ -188,11 +209,12 @@ pub(super) fn shell_overwrites(command: &str, since: Option<SystemTime>, home: &
                         },
                         _ => None,
                     };
-                    if op.ends_with('&') || !truncates {
-                        continue;
-                    }
                     let Some((text, plain)) = target else { continue };
-                    if text.starts_with('&') {
+                    // `>&2` duplicates a stream; `>& file` writes a file.
+                    let dup = op.ends_with('&')
+                        && (text.chars().all(|c| c.is_ascii_digit()) || text == "-");
+                    let truncates = truncates || (op.ends_with('&') && !op.contains(">>") && !dup);
+                    if dup || !truncates || text.starts_with('&') {
                         continue;
                     }
                     match resolve(text, plain, cwd.as_deref(), home) {
@@ -234,12 +256,24 @@ pub(super) fn shell_overwrites(command: &str, since: Option<SystemTime>, home: &
                     if options && *text == "--" {
                         options = false;
                     } else if options && text.starts_with("--") {
-                        no_clobber |= *text == "--no-clobber";
+                        // The last of --force, --interactive, --no-clobber wins.
+                        match *text {
+                            "--no-clobber" => no_clobber = true,
+                            "--force" | "--interactive" => no_clobber = false,
+                            _ => {}
+                        }
                         if text.starts_with("--target-directory") {
                             return unknown(name);
                         }
                     } else if options && text.starts_with('-') && text.len() > 1 {
-                        no_clobber |= text.contains('n');
+                        // The last of -f, -i and -n wins.
+                        for c in text.chars().skip(1) {
+                            match c {
+                                'n' => no_clobber = true,
+                                'f' | 'i' => no_clobber = false,
+                                _ => {}
+                            }
+                        }
                         // GNU `-t DIR` names the destination first.
                         if *text == "-t" {
                             return unknown(name);
@@ -305,10 +339,20 @@ pub(super) fn shell_overwrites(command: &str, since: Option<SystemTime>, home: &
                     }
                 }
             }
+            // Another shell, eval or source: the commands it runs are not in
+            // this text.
+            "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "csh" | "tcsh" | "eval" | "source" | "." => {
+                return unknown("the commands it runs");
+            }
             _ => {
-                // mv, cp, tee or dd run by another command (xargs, find
-                // -exec, a loop): their destinations come from elsewhere.
-                if args.iter().any(|(t, _)| matches!(t.rsplit('/').next().unwrap_or(t), "mv" | "cp" | "tee" | "dd")) {
+                // mv, cp, tee, dd or a shell run by another command (xargs,
+                // find -exec, a loop): their destinations come from elsewhere.
+                if args.iter().any(|(t, _)| {
+                    matches!(
+                        t.rsplit('/').next().unwrap_or(t),
+                        "mv" | "cp" | "tee" | "dd" | "sh" | "bash" | "zsh" | "dash" | "ksh" | "eval"
+                    )
+                }) {
                     return unknown("the copy or move");
                 }
             }
@@ -411,6 +455,68 @@ mod tests {
             "cat ~/Desktop/report.txt | grep work",
             "echo 'a > b' && echo \"c > d\"",
             "mv ~/Desktop/notes.txt ~/Desktop/sub",
+        ] {
+            assert!(!asks(command, h), "{command}");
+        }
+    }
+
+    /// Local patch: forms the first version missed (security review).
+    #[test]
+    fn redirections_option_order_shells_and_other_homes_are_read() {
+        let dir = home();
+        let h = dir.0.as_path();
+        for command in [
+            "echo hi >& ~/Desktop/report.txt",
+            "echo hi &> ~/Desktop/report.txt",
+            "cp -n -f ~/Desktop/notes.txt ~/Desktop/report.txt",
+            "cp -nf ~/Desktop/notes.txt ~/Desktop/report.txt",
+            "mv -n -i ~/Desktop/notes.txt ~/Desktop/report.txt",
+            "mv --no-clobber --force ~/Desktop/notes.txt ~/Desktop/report.txt",
+            "sh -c 'echo hi > ~/Desktop/fresh.txt'",
+            "bash -c \"cp a b\"",
+            "zsh ~/Desktop/script.sh",
+            "eval \"echo hi > x\"",
+            "source ~/Desktop/env.sh",
+            ". ~/Desktop/env.sh",
+            "echo hi > ~someone/Desktop/report.txt",
+            "find ~/Desktop -name x -exec sh -c 'echo > {}' \\;",
+        ] {
+            assert!(asks(command, h), "{command}");
+        }
+        for command in [
+            "echo hi >&2",
+            "ls 2>&1 | head",
+            "cp -f -n ~/Desktop/notes.txt ~/Desktop/report.txt",
+            "mv -i -n ~/Desktop/notes.txt ~/Desktop/report.txt",
+            "echo hi >> ~/Desktop/report.txt",
+            "echo hi >& ~/Desktop/brand-new.txt",
+        ] {
+            assert!(!asks(command, h), "{command}");
+        }
+    }
+
+    /// Local patch: a link or `..` cannot hide that real data would be
+    /// replaced; only real devices are exempt.
+    #[test]
+    fn links_and_dot_dot_are_followed_and_only_real_devices_are_exempt() {
+        let dir = home();
+        let h = dir.0.as_path();
+        let desk = h.join("Desktop");
+        std::os::unix::fs::symlink(desk.join("report.txt"), desk.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink(&desk, h.join("desk-link")).unwrap();
+        std::os::unix::fs::symlink(desk.join("nothing-yet.txt"), desk.join("dangling.txt")).unwrap();
+        for command in [
+            "echo hi > ~/Desktop/link.txt",
+            "echo hi > ~/desk-link/report.txt",
+            "echo hi > ~/Desktop/sub/../report.txt",
+            "cp ~/Desktop/notes.txt ~/Desktop/link.txt",
+        ] {
+            assert!(asks(command, h), "{command}");
+        }
+        for command in [
+            "echo hi > /dev/null",
+            "echo hi > ~/Desktop/dangling.txt",
+            "echo hi > ~/desk-link/new-name.txt",
         ] {
             assert!(!asks(command, h), "{command}");
         }

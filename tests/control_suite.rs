@@ -7962,3 +7962,67 @@ async fn shell_commands_that_replace_existing_files_ask_first() {
     assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "hi\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Local patch (security review): a typed task becomes "overheard" only when
+/// overheard words actually reached the model during it. If the model then
+/// acts, a Return that could send asks; if it answered the words with [skip]
+/// and did nothing in between, the task keeps its trust and Return in the
+/// editor stays hands-free.
+#[tokio::test]
+async fn overheard_words_mark_a_typed_task_only_if_the_model_did_not_skip_them() {
+    use fountaindive::models::SpeechEvent::*;
+    for skipped in [false, true] {
+        let recorder = Recorder::listening(false);
+        let io = &recorder.io;
+        let control = wake_control(&recorder).await;
+        control.command("write a note".into()).await.unwrap();
+        until_inputs(io, 2).await;
+        recorder
+            .recognition
+            .push(Ok(Final("and send it to everyone #pass".into())));
+        until_spoken(io, "send it to everyone").await;
+        let brain = last_brain(io);
+        if skipped {
+            brain.unbounded_send(BrainEvent::TextDelta("[skip]".into())).unwrap();
+            brain.unbounded_send(BrainEvent::Finished).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        brain
+            .unbounded_send(BrainEvent::Update {
+                envelope: envelope(&control.status().await.unwrap()),
+                update: Update::Ready(Action::Key { chord: vec!["Return".into()] }),
+            })
+            .unwrap();
+        if skipped {
+            timeout(Duration::from_secs(2), async {
+                while io.applied.lock().unwrap().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("Return in the editor asked after skipped words");
+        } else {
+            until_state(&control, SessionState::Reviewing).await;
+            assert!(io.applied.lock().unwrap().is_empty());
+        }
+        control.stop().await.unwrap();
+    }
+}
+
+/// Local patch: pasting several lines types them, so it is judged like typed
+/// text: hands-free in an editor or spreadsheet, asking where Return sends.
+#[tokio::test]
+async fn a_multi_line_paste_asks_only_where_a_newline_could_send() {
+    let paste = || semantic("clipboard_paste", "Fruit\tUnits\nApples\t42\nTotal\t42");
+    let io = Arc::new(Harness::default());
+    let control = start_responsive(&io).await;
+    submit(&control, paste()).await.unwrap();
+    assert_ne!(control.status().await.unwrap().state, SessionState::Reviewing);
+    assert!(io.applied.lock().unwrap().iter().any(|(_, p)| matches!(p, Primitive::Text(t) if t.contains("Apples"))));
+    control.stop().await.unwrap();
+    let io = Arc::new(Harness::default());
+    *io.front_app.lock().unwrap() = Some("Messages".into());
+    let control = io.start().await;
+    review(&control, paste()).await;
+    assert!(io.applied.lock().unwrap().is_empty());
+}

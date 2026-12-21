@@ -336,6 +336,12 @@ pub(super) fn presses_return(update: &Update) -> bool {
     match update {
         Update::Ready(Action::Key { chord }) => key_return(chord),
         Update::Ready(Action::Text(text)) => text.contains(['\r', '\n']),
+        // Local patch: clipboard_paste with text types that text, so it is
+        // judged like typed text (a multi-line paste into a spreadsheet asked
+        // every time, whatever the app).
+        Update::SemanticAction { intent, target, .. } if intent.eq_ignore_ascii_case("clipboard_paste") => {
+            target.contains(['\r', '\n'])
+        }
         // Local patch: text set into an element is judged like typed text.
         Update::Ready(Action::Element {
             text: Some(text), ..
@@ -440,6 +446,10 @@ pub(super) fn newline_in_editor(update: &Update, observation: &Observation) -> b
         }),
         Update::Ready(Action::Text(text)) => {
             !shell(text) && !text.contains(['\x08', '\x7f']) && text.contains(['\r', '\n'])
+        }
+        // Local patch: pasted text is typed text.
+        Update::SemanticAction { intent, target, .. } if intent.eq_ignore_ascii_case("clipboard_paste") => {
+            !shell(target) && !target.contains(['\x08', '\x7f']) && target.contains(['\r', '\n'])
         }
         // A block of steps whose only reviewable part is a Return or a
         // newline: judged the same way as a single Return.

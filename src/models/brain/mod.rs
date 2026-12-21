@@ -164,6 +164,20 @@ impl UsageMeter {
                 .find_map(|p| usage.pointer(p)?.as_u64())
                 .unwrap_or_default()
         };
+        // Local patch: one line per model reply, for measuring prompt
+        // caching and turn size.
+        tracing::debug!(
+            input = count(&["/input_tokens", "/prompt_tokens"]),
+            cached = count(&[
+                "/input_tokens_details/cached_tokens",
+                "/prompt_tokens_details/cached_tokens",
+                "/cached_input_tokens",
+                "/prompt_cache_hit_tokens",
+            ]),
+            output = count(&["/output_tokens", "/completion_tokens"]),
+            cost = usage.get("cost").and_then(serde_json::Value::as_f64).unwrap_or_default(),
+            "model usage"
+        );
         let mut total = self.0.lock().unwrap();
         total.input_tokens = total
             .input_tokens

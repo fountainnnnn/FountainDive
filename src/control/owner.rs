@@ -136,6 +136,10 @@ pub(super) struct Owner {
     pub(super) last_step_sure: bool,
     /// Local patch: the user added to or corrected this task while it ran.
     pub(super) steered_in_task: bool,
+    /// Local patch: the turn's trust before overheard words were passed to
+    /// the model mid-task; restored if the model answered them with [skip]
+    /// and did nothing in between.
+    pub(super) trust_before_overheard: Option<bool>,
     pending: Option<Pending>,
     active_command: Option<ToolCall>,
     hud_command: Option<Arc<str>>,
@@ -363,6 +367,7 @@ impl Owner {
             step_sure: false,
             last_step_sure: false,
             steered_in_task: false,
+            trust_before_overheard: None,
             pending: None,
             active_command: None,
             hud_command: None,
@@ -1878,6 +1883,11 @@ impl Owner {
 
     /// `observation`: the screenshot the call (or its action block) refers to.
     fn admit(&mut self, mut update: Update, reply: Destination, observation: Option<u64>) {
+        // Local patch: the model acted after overheard words reached it, so
+        // they may have steered this step: the turn stays overheard.
+        if reply.tool.is_some() {
+            self.trust_before_overheard = None;
+        }
         if !self.permits(&reply.origin) {
             self.finish_step(reply, None, Ok(self.nack("Execution authority expired")));
             return;
@@ -1932,12 +1942,7 @@ impl Owner {
             overheard: (self.overheard_turn || self.media_turn) && reply.tool.is_some(),
             auth_dialog: reply.tool.is_some() && admission::auth_dialog(self.last.as_ref()),
             media_turn: self.media_turn && reply.tool.is_some(),
-            ai_prompt_trusted: !self.media_turn
-                && (!self.overheard_turn
-                    || matches!(
-                        self.command_origin,
-                        Some(CommandOrigin::Cli | CommandOrigin::Tui | CommandOrigin::LocalText)
-                    )),
+            ai_prompt_trusted: !self.overheard_turn && !self.media_turn,
             task_since: self
                 .objective
                 .as_ref()

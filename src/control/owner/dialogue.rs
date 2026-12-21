@@ -1332,6 +1332,7 @@ impl Owner {
         self.typed_in_task = false;
         self.steered_in_task = false;
         self.last_step_sure = false;
+        self.trust_before_overheard = None;
         if crate::models::ESCALATED.swap(false, std::sync::atomic::Ordering::Relaxed) {
             tracing::info!("New task: back to the everyday model");
         }
@@ -1471,6 +1472,7 @@ impl Owner {
         // Local patch: only the wake word (or typed text, or a Confirm click)
         // marks words as surely the user's. Anything else starting or steering
         // the turn makes its sends ask first, prompts to AI apps included.
+        let trusted_before = !self.overheard_turn;
         self.overheard_turn = !(trust == Trust::Addressed && self.config.wake_enabled);
         // Local patch: whose words start this turn. The wake word (or no wake
         // word configured) quiets the room; speech without it counts as the
@@ -1521,6 +1523,12 @@ impl Owner {
         if replace_filler {
             tracing::warn!("A clear request replaces a turn started by unsure speech");
         } else if self.can_interject() {
+            // Local patch: these words reach the model, so the turn now counts
+            // as overheard; remember the trust it had in case the model only
+            // answers them with [skip].
+            if trusted_before && self.overheard_turn && self.trust_before_overheard.is_none() {
+                self.trust_before_overheard = Some(false);
+            }
             self.interject(framed);
             self.media_turn |= media_wake;
             return;
@@ -2522,6 +2530,14 @@ and what the user is doing now say] {text}",
             let reply = self.reply_buf.trim().to_owned();
             self.reply_buf.clear();
             self.said_something = shown_reply(&reply).is_some();
+            // Local patch: the model left the overheard words alone and did
+            // nothing since: they did not steer the turn.
+            if reply == crate::models::NOTHING_TO_DO
+                && let Some(overheard) = self.trust_before_overheard.take()
+            {
+                tracing::debug!("Overheard words were skipped: the turn keeps its trust");
+                self.overheard_turn = overheard;
+            }
             // Each model response starts a fresh status line.
             self.status_line.clear();
             // Local patch: the model itself says when an ongoing job over
