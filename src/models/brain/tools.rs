@@ -113,7 +113,7 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
             "click",
             "Move the pointer to a target and click it (defaults to one left click; no separate move call needed). After clicking, inspect the updated screenshot: if the requested change is now visible (even if verification reports uncertain), finish by replying briefly with no tool calls instead of clicking again.",
             json!({"target":target,
-            "button":{"type":"string","enum":["left","middle","right"]},"count":{"type":"integer","minimum":1,"maximum":u8::MAX}}),
+            "button":{"type":"string","enum":["left","middle","right"]},"count":{"type":"integer","minimum":1,"maximum":u8::MAX,"description":CLICK_COUNT}}),
             &["target"],
         ),
         function(
@@ -197,21 +197,15 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         function(
             "action_block",
             "When blocks are enabled, propose 1 to 10 sequential steps. Use exactly one action per item. A review stops the sequence.",
+            // Local patch: every step kind is a closed object with only its
+            // declared fields, and a step has exactly one kind. The step
+            // bodies used to be open objects, so nothing in the schema stopped
+            // a model from inventing a field ("count_tap" for count) or
+            // putting two kinds in one step; each such block was rejected.
             json!({"steps":{"type":"array","minItems":1,"maxItems":ActionBlock::MAX_STEPS,
-                "items":{"type":"object","additionalProperties":false,"properties":{
-                    "move":{"type":"object","properties":{"target":target},"required":["target"]},
-                    "click":{"type":"object","properties":{"target":target,
-                        "button":{"type":"string","enum":["left","middle","right"]},
-                        "count":{"type":"integer","minimum":1,"maximum":255}},
-                        "required":["target"]},
-                    "type_text":{"type":"object","properties":{"text":string},"required":["text"]},
-                    "press_key":{"type":"object","properties":{"chord":{"type":"array","items":string,"minItems":1}},"required":["chord"]},
-                    "scroll":{"type":"object","properties":{"target":target,"delta":{"type":"integer","minimum":-20,"maximum":20}},"required":["target","delta"]},
-                    "wait":{"type":"object","properties":{"ms":{"type":"integer","minimum":0}},"required":["ms"]},
-                    // Local patch: drags in a block (placing or joining shapes).
-                    "drag":{"type":"object","properties":{"from":target,"to":target},"required":["from","to"]},
-                    "element":{"type":"object","properties":element.clone(),"required":["number","action"]}
-                }}
+                "items":{"type":"object","additionalProperties":false,"minProperties":1,"maxProperties":1,
+                    "description":"One step: an object with exactly one key, the kind of step. Put a second action in a separate step.",
+                    "properties":block_steps(&target, &element)}
             }}),
             &["steps"],
         ),
@@ -253,6 +247,31 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
             &["strokes"],
         ),
     ]
+}
+
+/// Local patch: how many clicks, described where the model reads it.
+const CLICK_COUNT: &str = "Number of clicks: 2 for a double click. Default 1.";
+
+/// Local patch: the step kinds of an action block, each a closed object.
+fn block_steps(target: &Value, element: &Value) -> Value {
+    let string = json!({"type":"string"});
+    let step = |properties: Value, required: &[&str]| {
+        json!({"type":"object","additionalProperties":false,"properties":properties,"required":required})
+    };
+    json!({
+        "move":step(json!({"target":target}), &["target"]),
+        "click":step(json!({"target":target,
+            "button":{"type":"string","enum":["left","middle","right"]},
+            "count":{"type":"integer","minimum":1,"maximum":255,"description":CLICK_COUNT}}), &["target"]),
+        "type_text":step(json!({"text":string}), &["text"]),
+        "press_key":step(json!({"chord":{"type":"array","items":string,"minItems":1,
+            "description":"One key chord, e.g. [\"Command\",\"A\"]. Another key press is another step."}}), &["chord"]),
+        "scroll":step(json!({"target":target,"delta":{"type":"integer","minimum":-20,"maximum":20}}), &["target","delta"]),
+        "wait":step(json!({"ms":{"type":"integer","minimum":0}}), &["ms"]),
+        // Local patch: drags in a block (placing or joining shapes).
+        "drag":step(json!({"from":target,"to":target}), &["from","to"]),
+        "element":step(element.clone(), &["number","action"])
+    })
 }
 
 /// Local patch: the names semantic_action accepts.
@@ -371,6 +390,18 @@ pub(in crate::models) fn feedback<T>(result: &Result<T, ToolError>) -> Value {
         Ok(_) => {
             json!({"status":"skipped","error":"Skipped due to another invalid call. Retry the corrected batch."})
         }
+    }
+}
+
+/// Local patch: tools that only bundle what other tools do one at a time.
+/// When one keeps being rejected it is withheld for the rest of the turn,
+/// and this note tells the model how to send the same work instead.
+pub(in crate::models) fn single_steps_instead(name: &str) -> Option<&'static str> {
+    match name {
+        "action_block" => Some(
+            "[from Dive, not the user] Your action_block could not be read twice in a row, so it is off for now. Send the same steps as separate tool calls, one tool call per step (click, key, text, drag, element, wait), in one reply if you like.",
+        ),
+        _ => None,
     }
 }
 
@@ -1180,6 +1211,55 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Local patch: the model invented `count_tap` and put two kinds in one
+    /// step because the step bodies were open objects. Every step kind is
+    /// now closed, a step has exactly one kind, and the schema still accepts
+    /// what the parser accepts and refuses what it refuses.
+    #[test]
+    fn block_steps_are_closed_objects_with_exactly_one_kind() {
+        for motor in [
+            super::super::MotorMode::Direct,
+            super::super::MotorMode::Grounded,
+            super::super::MotorMode::Unspecified,
+        ] {
+            let tools = declarations(motor);
+            let block = tools.iter().find(|tool| tool["name"] == "action_block").unwrap();
+            let items = &block["parameters"]["properties"]["steps"]["items"];
+            assert_eq!(items["additionalProperties"], false);
+            assert_eq!(items["minProperties"], 1);
+            assert_eq!(items["maxProperties"], 1);
+            let kinds = items["properties"].as_object().unwrap();
+            for kind in ["move", "click", "type_text", "press_key", "scroll", "wait", "drag", "element"] {
+                let body = &kinds[kind];
+                assert_eq!(body["type"], "object", "{kind}");
+                assert_eq!(body["additionalProperties"], false, "{kind}");
+                for required in body["required"].as_array().unwrap() {
+                    assert!(body["properties"].get(required.as_str().unwrap()).is_some(), "{kind}");
+                }
+            }
+            assert_eq!(kinds.len(), 8);
+            assert!(kinds["click"]["properties"]["count"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("double click"));
+        }
+        // The parser keeps refusing an invented field: the schema closes the
+        // door, the parser still checks every step.
+        let bad = json!({"steps":[{"click":{"target":{"point":{"x":0.4,"y":0.6}},"count_tap":2}}]});
+        let error = update("action_block", bad).err().unwrap().to_string();
+        assert!(error.contains("count_tap") && error.contains("step 1"), "{error}");
+        let two = json!({"steps":[{"click":{"target":{"point":{"x":0.4,"y":0.6}}},"press_key":{"chord":["Command","a"]}}]});
+        assert!(update("action_block", two).is_err());
+    }
+
+    #[test]
+    fn only_bundling_tools_have_single_step_stand_ins() {
+        assert!(single_steps_instead("action_block").is_some_and(|note| note.contains("separate tool calls")));
+        for tool in ["click", "key", "text", "semantic_action", "element", "drag", "annotate"] {
+            assert!(single_steps_instead(tool).is_none(), "{tool}");
+        }
+    }
 
     #[test]
     fn block_schema_and_gateway_enforce_the_same_grounded_targets() {

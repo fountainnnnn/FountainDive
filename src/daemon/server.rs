@@ -183,6 +183,8 @@ impl DaemonServer {
             hud_style: hud_override.map_or(app.ui.hud_style, |h| h.style),
             ..Default::default()
         };
+        // Local patch: the engine's own reply words follow the HUD language.
+        crate::i18n::set_ui_locale(initial.locale);
         Ok(Self(Arc::new(Resident {
             host: LocalHost::new(control).with_monitor(app.control.monitor_id.clone()),
             root,
@@ -684,6 +686,8 @@ impl DaemonServer {
         }
         let overlay = &self.0.overlay;
         overlay.set_locale(s.locale);
+        // Local patch: the engine's own reply words follow the HUD language.
+        crate::i18n::set_ui_locale(s.locale);
         overlay.set_skin(s.skin.clone());
         overlay.set_hud_anchor(s.hud_anchor);
         overlay.set_hud_style(s.hud_style);

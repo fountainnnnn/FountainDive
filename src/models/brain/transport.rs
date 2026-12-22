@@ -534,10 +534,6 @@ impl Recovery {
         self.0 += 1;
         Ok(())
     }
-
-    pub(in crate::models) fn attempts(&self) -> usize {
-        self.0
-    }
 }
 
 impl Records {

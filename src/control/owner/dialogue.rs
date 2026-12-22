@@ -857,30 +857,92 @@ impl<'a> RememberIntent<'a> {
 /// the assistant for something; only a confident "no" is dropped, to save a
 /// brain call. It runs off the owner loop. A missing key, any failure, or
 /// FOUNTAINDIVE_REQUEST_FILTER=off lets the speech through as unsure.
+/// Local patch: with `task` (a task is running), the words must also be
+/// about that task (see `mid_task_verdict`).
 fn request_filter(
     text: String,
     conversation: String,
     in_room: bool,
+    task: bool,
 ) -> BoxFuture<'static, (String, Trust)> {
+    Box::pin(async move {
+        let trust = if task {
+            // Both questions in parallel: no added wait.
+            let (request, about) = futures::join!(
+                request_score(&text, &conversation),
+                task_score(&text, &conversation)
+            );
+            let trust = mid_task_verdict(request, about, correction_cue(&text), in_room);
+            if trust == Trust::NotForDive && request_verdict(request, in_room) != Trust::NotForDive {
+                tracing::warn!(?request, ?about, "Speech during a task ignored: it is not about the task");
+            }
+            trust
+        } else {
+            request_verdict(request_score(&text, &conversation).await, in_room)
+        };
+        (text, trust)
+    })
+}
+
+/// Local patch: the request check's score as a verdict.
+fn request_verdict(p: Option<f64>, in_room: bool) -> Trust {
     // Measured 2026-12-20 on 20 phrases: real requests scored >= 0.50, filler
     // ("The", "Thank you.", "Bye.") 0.14-0.38 with conversation context.
     const DROP_BELOW: f64 = 0.40;
     const LIKELY_FROM: f64 = 0.5;
-    Box::pin(async move {
-        // Local patch: while people nearby talk to each other the bar rises:
-        // only speech that reads clearly as a request reaches the model, and
-        // the model's label says it came during a conversation. The check
-        // itself judges the words alone: told about the conversation, it
-        // scored even plain commands ("Create a text file on my desktop…",
-        // 0.13) as part of it, so the room state stays out of its question.
-        let drop_below = if in_room { LIKELY_FROM } else { DROP_BELOW };
-        let trust = match request_score(&text, &conversation).await {
-            Some(p) if p < drop_below => Trust::NotForDive,
-            Some(p) if p >= LIKELY_FROM => Trust::Likely,
-            _ => Trust::Unsure,
-        };
-        (text, trust)
-    })
+    // Local patch: while people nearby talk to each other the bar rises:
+    // only speech that reads clearly as a request reaches the model, and
+    // the model's label says it came during a conversation. The check
+    // itself judges the words alone: told about the conversation, it
+    // scored even plain commands ("Create a text file on my desktop…",
+    // 0.13) as part of it, so the room state stays out of its question.
+    let drop_below = if in_room { LIKELY_FROM } else { DROP_BELOW };
+    match p {
+        Some(p) if p < drop_below => Trust::NotForDive,
+        Some(p) if p >= LIKELY_FROM => Trust::Likely,
+        _ => Trust::Unsure,
+    }
+}
+
+/// Local patch: speech heard while a task runs reaches the model only when
+/// it plausibly concerns that task: a change, correction, addition, pause,
+/// stop or question about it. Dialogue from a TV in the room ("I'm going to
+/// go to the next one.", scored 0.78 and 0.69 as a request) was handed to
+/// the model mid-task, which then owed it an answer and checked the task
+/// again. A second question to the same check asks whether the words are
+/// about the running task; when it gives no answer, a correction opening
+/// ("no", "actually", "instead"...) or a clear request score passes. With no
+/// score at all (check off or failed) the speech still goes through,
+/// cautiously labelled, so a real correction is never lost. Whole-utterance
+/// stop words are handled before this and always work.
+fn mid_task_verdict(request: Option<f64>, about: Option<f64>, cue: bool, in_room: bool) -> Trust {
+    const ABOUT_FROM: f64 = 0.5;
+    const CLEAR_REQUEST: f64 = 0.85;
+    let trust = request_verdict(request, in_room);
+    if request.is_none() && about.is_none() {
+        return trust;
+    }
+    // A clear command passes even when it is about something else: the user
+    // may give a new request while a task runs.
+    let clear = request.is_some_and(|p| p >= CLEAR_REQUEST);
+    let passes = match about {
+        Some(p) => p >= ABOUT_FROM || clear,
+        None => cue || clear,
+    };
+    if passes { trust } else { Trust::NotForDive }
+}
+
+/// Local patch: words that open a correction of what is being done. Only a
+/// fallback for when the task question gives no answer.
+fn correction_cue(text: &str) -> bool {
+    const OPENERS: [&str; 14] = [
+        "no", "nope", "not", "don't", "dont", "stop", "wait", "hold", "cancel", "actually",
+        "instead", "undo", "rather", "never",
+    ];
+    text.split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
+        .find(|word| !word.is_empty())
+        .map(|word| word.to_lowercase().replace('’', "'"))
+        .is_some_and(|word| OPENERS.contains(&word.as_str()))
 }
 
 /// Local patch: whether the pre-filter will give a real verdict (it is on,
@@ -907,23 +969,86 @@ fn filter_key() -> Option<&'static String> {
 }
 
 async fn request_score(text: &str, conversation: &str) -> Option<f64> {
+    // Local patch: a scripted stand-in for tests, never a remote call. Words
+    // tagged #drop or #pass get that verdict after a filter-like delay;
+    // everything else gets no verdict at once, like "off".
+    let scripted = || {
+        if text.contains("#drop") {
+            Some(0.0)
+        } else if text.contains("#unsure") {
+            Some(0.45)
+        } else if text.contains("#mid") {
+            Some(0.78)
+        } else if text.contains("#pass") {
+            Some(0.9)
+        } else {
+            None
+        }
+    };
+    score(
+        "request",
+        "heard is speech picked up by the microphone of a computer that has a voice assistant. \
+         Answer whether the speaker said it to the assistant, as an instruction or question for \
+         the computer: about this computer, its screen, apps, files, the web, or a self-contained \
+         thing to do or answer. Speech said to another person in the room or on a phone, talk \
+         about shared plans, people or things ('did you see...', 'I think the meeting moved...'), \
+         opinions, replies to someone else, sentence fragments, and audio from a video or song \
+         are not, even when an assistant could act on them. conversation holds the latest \
+         exchange between the user and the assistant, if any: a follow-up or correction to it is \
+         said to the assistant.",
+        text,
+        conversation,
+        scripted,
+    )
+    .await
+}
+
+/// Local patch: the second question while a task runs: are the words about
+/// that task? Scripted stand-in: #ontask and #offtask.
+async fn task_score(text: &str, conversation: &str) -> Option<f64> {
+    let scripted = || {
+        if text.contains("#offtask") {
+            Some(0.0)
+        } else if text.contains("#ontask") {
+            Some(0.9)
+        } else {
+            None
+        }
+    };
+    score(
+        "task",
+        TASK_QUESTION,
+        text,
+        conversation,
+        scripted,
+    )
+    .await
+}
+
+/// Local patch: what the check is asked about speech heard during a task.
+const TASK_QUESTION: &str = "heard is speech picked up by the microphone of a computer whose voice \
+assistant is busy with a task for its user; conversation holds the latest exchange and, after \
+'dive is working on:', that task. Answer whether the speaker is talking to the assistant about that \
+task: changing, correcting, adding to, pausing or stopping it, or asking about it. Talk between people \
+in the room or on a phone, dialogue from a TV, video or song, and remarks about what the speaker or \
+someone else is doing are not, even when they sound like instructions, unless they clearly refer to \
+the task.";
+
+/// Local patch: one question to the request check (Jev). None when it is
+/// off, has no key, or gives no answer.
+async fn score(
+    question: &str,
+    instructions: &str,
+    text: &str,
+    conversation: &str,
+    scripted: impl FnOnce() -> Option<f64>,
+) -> Option<f64> {
     let setting = std::env::var_os("FOUNTAINDIVE_REQUEST_FILTER");
     if setting.as_ref().is_some_and(|v| v == "off") {
         return None;
     }
-    // Local patch: a scripted stand-in for tests, never a remote call. Words
-    // tagged #drop or #pass get that verdict after a filter-like delay;
-    // everything else gets no verdict at once, like "off".
     if setting.as_ref().is_some_and(|v| v == "script") {
-        let verdict = if text.contains("#drop") {
-            0.0
-        } else if text.contains("#unsure") {
-            0.45
-        } else if text.contains("#pass") {
-            0.9
-        } else {
-            return None;
-        };
+        let verdict = scripted()?;
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         return Some(verdict);
     }
@@ -931,16 +1056,7 @@ async fn request_score(text: &str, conversation: &str) -> Option<f64> {
     let body = serde_json::json!({
         "model": "typesafe/jev-1.14",
         "state": {"heard": text, "conversation": conversation},
-        "questions": {"request": {"type": "noul", "instructions":
-            "heard is speech picked up by the microphone of a computer that has a voice assistant. \
-             Answer whether the speaker said it to the assistant, as an instruction or question for \
-             the computer: about this computer, its screen, apps, files, the web, or a self-contained \
-             thing to do or answer. Speech said to another person in the room or on a phone, talk \
-             about shared plans, people or things ('did you see...', 'I think the meeting moved...'), \
-             opinions, replies to someone else, sentence fragments, and audio from a video or song \
-             are not, even when an assistant could act on them. conversation holds the latest \
-             exchange between the user and the assistant, if any: a follow-up or correction to it is \
-             said to the assistant."}}
+        "questions": {question: {"type": "noul", "instructions": instructions}}
     });
     let started = std::time::Instant::now();
     let reply = reqwest::Client::new()
@@ -952,12 +1068,12 @@ async fn request_score(text: &str, conversation: &str) -> Option<f64> {
         .await
         .ok()?;
     let value = reply.json::<serde_json::Value>().await.ok()?;
-    let Some(p) = value["answers"]["request"]["noul"].as_f64() else {
+    let Some(p) = value["answers"][question]["noul"].as_f64() else {
         let error = value["error"]["message"].as_str().unwrap_or("no answer");
-        tracing::warn!(error, "request check failed; letting the speech through");
+        tracing::warn!(error, question, "request check failed; letting the speech through");
         return None;
     };
-    tracing::debug!(p, ms = started.elapsed().as_millis() as u64, "request check");
+    tracing::debug!(p, question, ms = started.elapsed().as_millis() as u64, "request check");
     Some(p)
 }
 
@@ -1350,6 +1466,16 @@ impl Owner {
         self.exchange.push_back(line.chars().take(300).collect());
     }
 
+    /// Local patch: a task the user asked for is running, so speech heard now
+    /// is checked against it (`mid_task_verdict`); `filter_context` names
+    /// the task for that check.
+    fn task_under_way(&self) -> bool {
+        matches!(self.status.state, Running | Reviewing)
+            && !self.filler_turn
+            && !self.quiet_check
+            && self.objective.is_some()
+    }
+
     /// Local patch: what the pre-filter is told about the exchange so far,
     /// so a follow-up ("the other one", "no, bigger") reads as a request.
     /// Speech the model did not act on is not part of it.
@@ -1448,8 +1574,8 @@ impl Owner {
         tracing::warn!("Speech during a task: passed to the model in the same conversation");
         let timeout = self.config.model_timeout;
         let brain = self.dialogue.as_mut().unwrap();
-        if brain.deadline.is_some() {
-            brain.deadline = Some(Instant::now() + timeout);
+        if let Some(at) = brain.deadline {
+            brain.deadline = Some(at.max(Instant::now() + timeout));
         }
         brain.pending_feedback.push_back(BrainInput::Text(text.clone()));
         brain.flush_input();
@@ -1685,7 +1811,12 @@ impl Owner {
         self.objective_before = Some(objective);
         if !named {
             self.partial_screens.push(command.clone());
-            let filter = request_filter(command, self.filter_context(), self.in_conversation());
+            let filter = request_filter(
+                command,
+                self.filter_context(),
+                self.in_conversation(),
+                self.task_under_way(),
+            );
             if let Some(mic) = self.speech.as_mut() {
                 mic.screening.push_back(filter);
             }
@@ -2453,10 +2584,12 @@ something else, the paused task is dropped: do only what they ask and never go b
     pub(super) async fn brain_event(&mut self, step: Result<BrainStep, String>) {
         // Local patch: the deadline is for a silent model, not for the whole
         // task. Every model step renews it, so long tasks are not cut off.
+        // It never moves earlier: a step in flight may have pushed it past
+        // its own deadline so that its result reaches the model first.
         if let Some(brain) = self.dialogue.as_mut()
-            && brain.deadline.is_some()
+            && let Some(at) = brain.deadline
         {
-            brain.deadline = Some(Instant::now() + self.config.model_timeout);
+            brain.deadline = Some(at.max(Instant::now() + self.config.model_timeout));
         }
         let (event, origin) = match step {
             Ok(BrainStep::Cancelled) => {
@@ -3550,8 +3683,12 @@ impl Owner {
                             first.to_uppercase().chain(chars).collect()
                         })
                     });
-                    let filter =
-                        request_filter(command.clone(), self.filter_context(), self.in_conversation());
+                    let filter = request_filter(
+                        command.clone(),
+                        self.filter_context(),
+                        self.in_conversation(),
+                        self.task_under_way(),
+                    );
                     if media_wake {
                         // Local patch: with other apps playing sound, the
                         // Mac's own speakers are the likeliest source of a
@@ -4250,5 +4387,58 @@ mod reply_display {
     fn the_status_is_the_latest_sentence_without_tags() {
         assert_eq!(status_text("Looking. Opening Freeform").as_deref(), Some("Opening Freeform"));
         assert_eq!(status_text("[Silent] Typing the title.").as_deref(), Some("Typing the title"));
+    }
+}
+
+#[cfg(test)]
+mod mid_task_speech {
+    use super::{Trust, correction_cue, mid_task_verdict, request_verdict};
+
+    /// Local patch: the logged case. TV dialogue scored 0.78 and 0.69 as a
+    /// request and reached the model mid-task; it now has to be about the
+    /// task as well.
+    #[test]
+    fn room_dialogue_during_a_task_is_kept_from_the_model() {
+        let tv = "I'm going to go to the next one.";
+        assert!(!correction_cue(tv));
+        for p in [0.78, 0.69] {
+            // The task question says it is not about the task.
+            assert_eq!(mid_task_verdict(Some(p), Some(0.1), false, false), Trust::NotForDive);
+            // The task question gave no answer: a mid score is not enough.
+            assert_eq!(mid_task_verdict(Some(p), None, false, false), Trust::NotForDive);
+            // Outside a task the request check alone decides, as before.
+            assert_eq!(request_verdict(Some(p), false), Trust::Likely);
+            // A clear command about something else is a new request and passes.
+            assert_eq!(mid_task_verdict(Some(0.9), Some(0.1), false, false), Trust::Likely);
+        }
+    }
+
+    #[test]
+    fn corrections_and_task_talk_during_a_task_still_reach_the_model() {
+        // About the task: passes with the request check's own label.
+        assert_eq!(mid_task_verdict(Some(0.8), Some(0.9), false, false), Trust::Likely);
+        assert_eq!(mid_task_verdict(Some(0.45), Some(0.9), false, false), Trust::Unsure);
+        // No task answer: a correction opening or a clear request passes.
+        for words in ["No, make it blue", "Actually, call it groceries", "don't save it", "Wait, not that one"] {
+            assert!(correction_cue(words), "{words}");
+            assert_eq!(mid_task_verdict(Some(0.7), None, true, false), Trust::Likely);
+        }
+        assert_eq!(mid_task_verdict(Some(0.9), None, false, false), Trust::Likely);
+        // No check at all (off or failed): never deaf, cautiously labelled.
+        assert_eq!(mid_task_verdict(None, None, false, false), Trust::Unsure);
+        assert_eq!(mid_task_verdict(None, Some(0.9), false, false), Trust::Unsure);
+        assert_eq!(mid_task_verdict(None, Some(0.1), false, false), Trust::NotForDive);
+        // A confident "not a request" stays dropped.
+        assert_eq!(mid_task_verdict(Some(0.2), Some(0.9), true, false), Trust::NotForDive);
+    }
+
+    #[test]
+    fn correction_openers_are_whole_first_words() {
+        for words in ["no", "Nope.", "NOT the red one", "Don’t close it", "stop scrolling", "instead use Pages"] {
+            assert!(correction_cue(words), "{words}");
+        }
+        for words in ["Oh no, oh no.", "Nobody leaves.", "Notes is open", "I don't know.", "", "  ...  "] {
+            assert!(!correction_cue(words), "{words}");
+        }
     }
 }

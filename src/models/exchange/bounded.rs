@@ -23,7 +23,7 @@ use crate::{
             media, ollama,
             tools::{self, FinishOnSuccess, Scene},
             transport::{
-                AttemptError, Events, Records, Recovery, Transport, invalid_response, output,
+                AttemptError, Events, Records, Transport, invalid_response, output,
             },
         },
     },
@@ -201,6 +201,115 @@ struct Transcript {
     /// Local patch: streamed dispatch. Notes for the model, sent with the
     /// next tool results, when part of its last reply did not run.
     notes: Vec<String>,
+    /// Local patch: tools taken away for the rest of this turn after the
+    /// model's calls to them kept being rejected (see `Rejections`).
+    withheld: HashSet<String>,
+}
+
+/// Local patch: what to do after a reply whose tool calls were rejected.
+#[derive(Debug, PartialEq, Eq)]
+enum Rejection {
+    /// Send the rejection back and let the model correct the call.
+    Retry,
+    /// Also take this tool away for the rest of the turn: the model keeps
+    /// getting it wrong, and other tools can do the same work.
+    Withhold(String),
+    /// Too many rejected replies in one turn: end it in plain words.
+    GiveUp,
+}
+
+/// Local patch: rejected replies within one model turn. A rejection used to
+/// count against the transport retry budget, so the third one in a row ended
+/// the task with the parser's message and paused it (a diagram task died
+/// after 33 s because the model wrote `count_tap` for `count` three times).
+/// A rejection now always goes back to the model as the tool's result; a
+/// bundling tool that keeps failing is withheld so the model sends the same
+/// steps one by one; and only a long run of rejections ends the turn, with
+/// plain words for the user.
+#[derive(Default)]
+struct Rejections {
+    replies: usize,
+    streak: Option<(String, usize)>,
+}
+
+impl Rejections {
+    /// Rejected replies in one turn before Dive gives up on it.
+    const LIMIT: usize = 5;
+    /// Rejected replies in a row naming the same tool before it is withheld.
+    const WITHHOLD_AFTER: usize = 2;
+
+    fn retried(&self) -> bool {
+        self.replies > 0
+    }
+
+    /// Records a rejected reply; `failed` names the calls that were refused.
+    fn record<'a>(&mut self, failed: impl IntoIterator<Item = &'a str>) -> Rejection {
+        self.replies += 1;
+        let failed: Vec<&str> = failed.into_iter().collect();
+        let streak = match self.streak.take() {
+            Some((tool, count)) if failed.contains(&tool.as_str()) => (tool, count + 1),
+            _ => (failed.first().copied().unwrap_or_default().to_owned(), 1),
+        };
+        if self.replies >= Self::LIMIT {
+            return Rejection::GiveUp;
+        }
+        if streak.1 >= Self::WITHHOLD_AFTER && tools::single_steps_instead(&streak.0).is_some() {
+            return Rejection::Withhold(streak.0);
+        }
+        self.streak = Some(streak);
+        Rejection::Retry
+    }
+}
+
+/// Local patch: the names of the calls a rejected batch refused (the others
+/// were only skipped alongside them).
+fn refused<'a>(calls: &'a [Call], responses: &[Value]) -> Vec<&'a str> {
+    calls
+        .iter()
+        .zip(responses)
+        .filter(|(_, response)| response["status"] == "failed")
+        .map(|(call, _)| call.name.as_str())
+        .collect()
+}
+
+/// Local patch: refuse calls to a withheld tool, with a result that says so,
+/// before the usual checks.
+fn withheld_batch<'a>(
+    withheld: &HashSet<String>,
+    calls: impl Iterator<Item = &'a Call> + Clone,
+) -> Option<tools::RejectedBatch> {
+    if !calls.clone().any(|call| withheld.contains(&call.name)) {
+        return None;
+    }
+    let reason = |name: &str| {
+        ModelError::Protocol(format!(
+            "{name} is off for now. Send its steps as separate tool calls, one tool call per step."
+        ))
+    };
+    let responses = calls
+        .clone()
+        .map(|call| {
+            let result: Result<(), tools::ToolError> = if withheld.contains(&call.name) {
+                Err(reason(&call.name).into())
+            } else {
+                Ok(())
+            };
+            tools::feedback(&result)
+        })
+        .collect();
+    let name = calls
+        .map(|call| call.name.as_str())
+        .find(|name| withheld.contains(*name))
+        .unwrap_or_default();
+    Some(tools::RejectedBatch {
+        error: reason(name),
+        responses,
+    })
+}
+
+/// Local patch: the declared tools, less any withheld for this turn.
+fn offered(tools: &mut Vec<Value>, withheld: &HashSet<String>) {
+    tools.retain(|tool| !tool["name"].as_str().is_some_and(|name| withheld.contains(name)));
 }
 
 /// Local patch: add watch_video stills to a turn, each labelled with its
@@ -360,6 +469,7 @@ impl Transcript {
             self.scene = Scene::default();
             self.video.clear();
             self.notes.clear();
+            self.withheld.clear();
         }
         Ok(())
     }
@@ -459,10 +569,12 @@ impl<C: Codec> Client<C> {
         self
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn complete(
         &self,
         ctx: &Ctx,
         epoch: &HttpEpoch,
+        withheld: &HashSet<String>,
         retry: bool,
         prior: &[Value],
         turn: &[Value],
@@ -470,6 +582,7 @@ impl<C: Codec> Client<C> {
     ) -> Result<Assistant, AttemptError> {
         let cfg = &self.config;
         let mut tools = declarations_for_mode(cfg.motor, epoch.mode(), cfg.blocks);
+        offered(&mut tools, withheld);
         if C::CHAT && epoch.mode() != crate::control::ExecutionMode::Guide {
             tools::allow_finish_on_success(&mut tools);
         }
@@ -533,7 +646,7 @@ impl<C: Codec> Client<C> {
             prior = rest;
         }
         let prior_len = prior.len();
-        let mut recovery = Recovery::default();
+        let mut rejections = Rejections::default();
         // Local patch: transient failures (rate limit, timeout, server error,
         // dropped connection) retry with backoff instead of pausing the task.
         const BACKOFF_MS: [u64; 3] = [500, 2_000, 8_000];
@@ -545,7 +658,8 @@ impl<C: Codec> Client<C> {
                 self.complete(
                     ctx,
                     &history.epoch,
-                    recovery.attempts() > 0 || transient > 0,
+                    &history.withheld,
+                    rejections.retried() || transient > 0,
                     prior,
                     &turn,
                     events,
@@ -586,20 +700,22 @@ impl<C: Codec> Client<C> {
                 tracing::debug!(reply = %reply.text.chars().take(160).collect::<String>(), "model reply");
             }
             turn.extend(reply.items);
-            match history
-                .epoch
-                .batch(config.motor, reply.calls.iter(), C::CHAT, config.blocks)
-            {
+            match withheld_batch(&history.withheld, reply.calls.iter()).map_or_else(
+                || {
+                    history
+                        .epoch
+                        .batch(config.motor, reply.calls.iter(), C::CHAT, config.blocks)
+                },
+                Err,
+            ) {
                 Ok((updates, finish)) => break (reply.calls, updates, finish, reply.text),
                 Err(batch) => {
-                    recovery.retry(batch.error)?;
-                    let answers = reply
-                        .calls
-                        .iter()
-                        .zip(batch.responses)
-                        .map(|(call, feedback)| self.codec.answer(call, &feedback))
-                        .collect();
-                    turn.extend(self.codec.answers(answers));
+                    if let Some(words) = self
+                        .rejected(&mut history.withheld, &mut turn, &mut rejections, &reply.calls, batch, events)
+                        .await?
+                    {
+                        break (Vec::new(), Vec::new(), FinishOnSuccess::Never, words);
+                    }
                 }
             }
         };
@@ -635,6 +751,59 @@ impl<C: Codec> Client<C> {
         Ok(())
     }
 
+    /// Local patch: a reply whose tool calls were refused. The refusal goes
+    /// back to the model as those calls' results, in the same turn, and the
+    /// model tries again. A bundling tool it keeps getting wrong is withheld
+    /// with a note on sending the steps one by one. After `Rejections::LIMIT`
+    /// refused replies the turn ends with plain words for the user, returned
+    /// here, instead of an error that pauses the task.
+    #[allow(clippy::too_many_arguments)]
+    async fn rejected(
+        &self,
+        withheld: &mut HashSet<String>,
+        turn: &mut Vec<Value>,
+        rejections: &mut Rejections,
+        calls: &[Call],
+        batch: tools::RejectedBatch,
+        events: &Events<BrainEvent>,
+    ) -> Result<Option<String>, ModelError> {
+        let verdict = rejections.record(refused(calls, &batch.responses));
+        let answers = calls
+            .iter()
+            .zip(&batch.responses)
+            .map(|(call, feedback)| self.codec.answer(call, feedback))
+            .collect();
+        turn.extend(self.codec.answers(answers));
+        match verdict {
+            Rejection::Retry => Ok(None),
+            Rejection::Withhold(tool) => {
+                tracing::warn!(%tool, "tool calls kept being rejected; withholding the tool for this turn");
+                if let Some(note) = tools::single_steps_instead(&tool) {
+                    append_user(&self.codec, turn, note)?;
+                }
+                withheld.insert(tool);
+                Ok(None)
+            }
+            Rejection::GiveUp => {
+                tracing::warn!(
+                    replies = rejections.replies,
+                    error = %batch.error,
+                    "tool calls kept being rejected; ending the turn in plain words"
+                );
+                let words = crate::i18n::I18nCatalog::new(crate::i18n::ui_locale())
+                    .text(crate::i18n::MsgKey::ReplyStepUnreadable)
+                    .to_owned();
+                // Chat transcripts take the engine's words as the assistant's;
+                // other protocols get them on screen only.
+                if C::CHAT {
+                    turn.push(self.codec.assistant_text(&words));
+                }
+                events.emit(BrainEvent::TextDelta(words.clone())).await?;
+                Ok(Some(words))
+            }
+        }
+    }
+
     /// Local patch: one attempt with streamed dispatch. The reply is kept by
     /// the caller, so a timeout or error after a step was handed over still
     /// leaves what was received.
@@ -643,6 +812,7 @@ impl<C: Codec> Client<C> {
         &self,
         ctx: &Ctx,
         epoch: &HttpEpoch,
+        withheld: &HashSet<String>,
         retry: bool,
         prior: &[Value],
         turn: &[Value],
@@ -654,6 +824,7 @@ impl<C: Codec> Client<C> {
     ) -> Result<(bool, bool), AttemptError> {
         let cfg = &self.config;
         let mut tools = declarations_for_mode(cfg.motor, epoch.mode(), cfg.blocks);
+        offered(&mut tools, withheld);
         if C::CHAT && epoch.mode() != crate::control::ExecutionMode::Guide {
             tools::allow_finish_on_success(&mut tools);
         }
@@ -748,12 +919,14 @@ impl<C: Codec> Client<C> {
             prior = rest;
         }
         let prior_len = prior.len();
-        let mut recovery = Recovery::default();
+        let mut rejections = Rejections::default();
         const BACKOFF_MS: [u64; 3] = [500, 2_000, 8_000];
         const ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
         let mut transient = 0usize;
         let mut reply = C::Reply::default();
-        let mut dispatch = Dispatch::new(ctx, config.motor, C::CHAT, config.blocks);
+        // Local patch: a withheld action_block is never dispatched early.
+        let blocks = |withheld: &HashSet<String>| config.blocks && !withheld.contains("action_block");
+        let mut dispatch = Dispatch::new(ctx, config.motor, C::CHAT, blocks(&history.withheld));
         let mut seq = history.seq;
         let mut note = None;
         let (calls, updates, finish_rule, text, handed) = loop {
@@ -762,7 +935,8 @@ impl<C: Codec> Client<C> {
                 self.complete_streamed(
                     ctx,
                     &history.epoch,
-                    recovery.attempts() > 0 || transient > 0,
+                    &history.withheld,
+                    rejections.retried() || transient > 0,
                     prior,
                     &turn,
                     events,
@@ -791,7 +965,7 @@ impl<C: Codec> Client<C> {
                         tracing::warn!(attempt = transient + 1, error = %e.error, "retrying the model request");
                         tokio::time::sleep(std::time::Duration::from_millis(BACKOFF_MS[transient])).await;
                         transient += 1;
-                        dispatch = Dispatch::new(ctx, config.motor, C::CHAT, config.blocks);
+                        dispatch = Dispatch::new(ctx, config.motor, C::CHAT, blocks(&history.withheld));
                         continue;
                     }
                     Err(e) => return Err(e.error),
@@ -806,23 +980,25 @@ impl<C: Codec> Client<C> {
                 }
                 log_calls(&assistant);
                 turn.extend(assistant.items);
-                match history
-                    .epoch
-                    .batch(config.motor, assistant.calls.iter(), C::CHAT, config.blocks)
-                {
+                match withheld_batch(&history.withheld, assistant.calls.iter()).map_or_else(
+                    || {
+                        history
+                            .epoch
+                            .batch(config.motor, assistant.calls.iter(), C::CHAT, config.blocks)
+                    },
+                    Err,
+                ) {
                     Ok((updates, finish)) => {
                         break (assistant.calls, updates, finish, assistant.text, 0);
                     }
                     Err(batch) => {
-                        recovery.retry(batch.error)?;
-                        let answers = assistant
-                            .calls
-                            .iter()
-                            .zip(batch.responses)
-                            .map(|(call, feedback)| self.codec.answer(call, &feedback))
-                            .collect();
-                        turn.extend(self.codec.answers(answers));
-                        dispatch = Dispatch::new(ctx, config.motor, C::CHAT, config.blocks);
+                        if let Some(words) = self
+                            .rejected(&mut history.withheld, &mut turn, &mut rejections, &assistant.calls, batch, events)
+                            .await?
+                        {
+                            break (Vec::new(), Vec::new(), FinishOnSuccess::Never, words, 0);
+                        }
+                        dispatch = Dispatch::new(ctx, config.motor, C::CHAT, blocks(&history.withheld));
                         continue;
                     }
                 }
@@ -1123,5 +1299,96 @@ impl<C: Codec> Brain for Client<C> {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn call(id: &str, name: &str, arguments: Value) -> Call {
+        Call {
+            id: id.into(),
+            name: name.into(),
+            arguments: arguments.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// Local patch: the log case. A block with an invented field, twice in a
+    /// row, withholds action_block instead of ending the task; a further
+    /// rejection is still retried; only the limit gives up.
+    #[test]
+    fn repeated_block_rejections_withhold_the_block_and_only_the_limit_gives_up() {
+        let mut rejections = Rejections::default();
+        assert_eq!(rejections.record(["action_block"]), Rejection::Retry);
+        assert!(rejections.retried());
+        assert_eq!(
+            rejections.record(["action_block"]),
+            Rejection::Withhold("action_block".into())
+        );
+        assert_eq!(rejections.record(["click"]), Rejection::Retry);
+        assert_eq!(rejections.record(["click"]), Rejection::Retry, "click has no stand-in");
+        assert_eq!(rejections.record(["click"]), Rejection::GiveUp);
+    }
+
+    #[test]
+    fn a_different_tool_starts_a_new_streak() {
+        let mut rejections = Rejections::default();
+        assert_eq!(rejections.record(["action_block"]), Rejection::Retry);
+        assert_eq!(rejections.record(["click"]), Rejection::Retry);
+        assert_eq!(rejections.record(["action_block"]), Rejection::Retry);
+        assert_eq!(
+            rejections.record(["click", "action_block"]),
+            Rejection::Withhold("action_block".into())
+        );
+    }
+
+    #[test]
+    fn a_bad_block_reports_the_block_as_refused_and_skips_its_siblings() {
+        let calls = [
+            call("a", "action_block", json!({"steps":[{"click":{"target":{"point":{"x":0.4,"y":0.6}},"count_tap":2}}]})),
+            call("b", "wait", json!({"ms":1})),
+        ];
+        let Err(batch) = tools::batch(crate::models::brain::MotorMode::Direct, calls.iter(), true) else {
+            panic!("an invented field is refused");
+        };
+        assert_eq!(refused(&calls, &batch.responses), ["action_block"]);
+        assert_eq!(batch.responses[1]["status"], "skipped");
+    }
+
+    #[test]
+    fn withheld_tools_are_neither_offered_nor_accepted() {
+        let withheld: HashSet<String> = ["action_block".to_owned()].into();
+        let mut offered_tools = declarations_for_mode(
+            crate::models::brain::MotorMode::Direct,
+            crate::control::ExecutionMode::default(),
+            true,
+        );
+        assert!(offered_tools.iter().any(|tool| tool["name"] == "action_block"));
+        offered(&mut offered_tools, &withheld);
+        assert!(!offered_tools.iter().any(|tool| tool["name"] == "action_block"));
+        assert!(offered_tools.iter().any(|tool| tool["name"] == "click"));
+
+        let block = [call("a", "action_block", json!({"steps":[{"wait":{"ms":1}}]}))];
+        let batch = withheld_batch(&withheld, block.iter()).expect("refused while withheld");
+        assert_eq!(batch.responses[0]["status"], "failed");
+        assert!(batch.responses[0]["error"].as_str().unwrap().contains("separate tool calls"));
+        let click = [call("b", "click", json!({"target":{"point":{"x":0.5,"y":0.5}}}))];
+        assert!(withheld_batch(&withheld, click.iter()).is_none());
+        assert!(withheld_batch(&HashSet::new(), block.iter()).is_none());
+    }
+
+    #[test]
+    fn a_new_turn_offers_withheld_tools_again() {
+        let mut transcript = Transcript::default();
+        transcript.withheld.insert("action_block".into());
+        let codec = crate::models::brain::chat::Protocol::OpenAI {
+            effort: None,
+            disable_thinking: false,
+        };
+        transcript.enter(&codec, 1).unwrap();
+        assert!(transcript.withheld.is_empty());
     }
 }

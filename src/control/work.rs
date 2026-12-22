@@ -11,6 +11,41 @@ use crate::{
 use super::owner::session::Location;
 use super::*;
 
+/// Local patch: how long after a step's deadline the step may take to
+/// report back before it is ended without its own report.
+pub(super) const STEP_REPORT_GRACE: Duration = Duration::from_secs(5);
+
+/// Local patch: what the model is told about a step that ran out of time.
+pub(super) const STEP_TIMED_OUT: &str = "This step did not finish in time and was stopped. Look at the screen to see whether it happened, then carry on.";
+
+/// Local patch: a step ends by `limit` at the latest. A step that has not
+/// reported back by then is dropped and reported as out of time, like one
+/// whose own deadline passed; the owner releases any held input and tells
+/// the model (see `timed_out_for_model`).
+pub(super) async fn bounded_step(
+    step: impl Future<Output = Result<ResultMsg, ControlError>>,
+    limit: Instant,
+) -> Result<ResultMsg, ControlError> {
+    tokio::time::timeout_at(limit, step).await.unwrap_or_else(|_| {
+        tracing::warn!("step did not report back in time");
+        Err(ModelError::DeadlineExceeded.into())
+    })
+}
+
+/// Local patch: a step the model asked for that ran out of time is the
+/// step's result for the model, so the task goes on from what is on screen.
+pub(super) fn timed_out_for_model(
+    result: Result<ResultMsg, ControlError>,
+    for_model: bool,
+) -> Result<ResultMsg, ControlError> {
+    match result {
+        Err(ControlError::Model(ModelError::DeadlineExceeded)) if for_model => {
+            Ok(ResultMsg::Failed(STEP_TIMED_OUT.into()))
+        }
+        result => result,
+    }
+}
+
 pub(super) struct Work {
     pub ctx: Ctx,
     pub pacing: ActionPacing,
@@ -810,5 +845,39 @@ pub(super) fn executed(receipt: Receipt, grounding: Option<Duration>) -> ResultM
             execution: receipt.completed_at.duration_since(receipt.started_at),
         },
         receipt,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Local patch: a step that never reports back (the logged launch that
+    /// never returned) still ends by its limit, and the model is told.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_that_never_reports_back_ends_in_time_and_the_model_is_told() {
+        let limit = Instant::now() + Duration::from_secs(65);
+        let never = std::future::pending::<Result<ResultMsg, ControlError>>();
+        let result = bounded_step(never, limit).await;
+        assert!(Instant::now() >= limit);
+        assert!(matches!(result, Err(ControlError::Model(ModelError::DeadlineExceeded))));
+        // A step the model asked for: its result says what happened.
+        match timed_out_for_model(result, true) {
+            Ok(ResultMsg::Failed(reason)) => assert_eq!(reason, STEP_TIMED_OUT),
+            other => panic!("{other:?}"),
+        }
+        // Anything else keeps the error as it was.
+        let local = timed_out_for_model(Err(ModelError::DeadlineExceeded.into()), false);
+        assert!(matches!(local, Err(ControlError::Model(ModelError::DeadlineExceeded))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_step_that_reports_back_keeps_its_own_result() {
+        let limit = Instant::now() + Duration::from_secs(65);
+        let done = async { Ok(ResultMsg::Failed("no such app".into())) };
+        let result = timed_out_for_model(bounded_step(done, limit).await, true);
+        assert!(matches!(result, Ok(ResultMsg::Failed(reason)) if reason == "no such app"));
+        let other = timed_out_for_model(Err(ControlError::InvalidRequest("bad".into())), true);
+        assert!(matches!(other, Err(ControlError::InvalidRequest(_))));
     }
 }

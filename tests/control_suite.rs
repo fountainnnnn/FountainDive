@@ -6653,6 +6653,46 @@ async fn speech_during_a_task_reaches_the_running_model_without_cancelling_it() 
     control.stop().await.unwrap();
 }
 
+/// Local patch: during a task, speech must be about the task to reach the
+/// model. Room dialogue that reads like a request ("I'm going to go to the
+/// next one.") is kept out, and the step in flight is not touched; a
+/// correction of the task still gets through.
+#[tokio::test]
+async fn room_dialogue_during_a_task_stays_out_but_a_correction_gets_through() {
+    let recorder = Recorder::listening(false);
+    let io = &recorder.io;
+    let control = wake_control(&recorder).await;
+    recorder
+        .recognition
+        .push(Ok(fountaindive::models::SpeechEvent::Final("Dive, draw a red box".into())));
+    until_inputs(io, 2).await;
+    let (ctx, events) = io.brains.lock().unwrap()[0].clone();
+    events
+        .unbounded_send(BrainEvent::Update {
+            envelope: envelope(&control.status().await.unwrap()),
+            update: Update::Ready(Action::Text("slow".into())),
+        })
+        .unwrap();
+    until_logged(io, "holding").await;
+
+    recorder.recognition.push(Ok(fountaindive::models::SpeechEvent::Final(
+        "I'm going to go to the next one. #mid #offtask".into(),
+    )));
+    recorder.recognition.push(Ok(fountaindive::models::SpeechEvent::Final(
+        "No, make it blue. #pass #ontask".into(),
+    )));
+    until_spoken(io, "make it blue").await;
+    assert!(
+        !spoken(io).iter().any(|text| text.contains("next one")),
+        "{:?}",
+        spoken(io)
+    );
+    assert_eq!(io.brains.lock().unwrap().len(), 1);
+    assert!(!ctx.cancellation_token.is_cancelled());
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+    control.stop().await.unwrap();
+}
+
 /// Local patch: words are never lost for arriving at the wrong moment: when
 /// they began during the previous task, when another command took over while
 /// they were said, or when the model finished just after they were passed on.

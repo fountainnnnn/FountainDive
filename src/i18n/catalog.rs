@@ -2255,6 +2255,14 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Decisiones salvadas",
             "Decisões salvas",
         ],
+        ReplyStepUnreadable => [
+            "I could not get that step to go through, so I stopped here. Say if you want me to try again.",
+            "这一步一直没能执行，我先停在这里。需要的话可以让我再试一次。",
+            "この手順をうまく実行できなかったので、ここで止めました。もう一度試す場合は言ってください。",
+            "이 단계를 실행하지 못해서 여기서 멈췄어요. 다시 시도하려면 말씀해 주세요.",
+            "No pude completar ese paso, así que me detuve aquí. Dime si quieres que lo intente de nuevo.",
+            "Não consegui concluir essa etapa, então parei aqui. Diga se quer que eu tente de novo.",
+        ],
     };
     rows[col(locale)]
 }
@@ -4566,6 +4574,14 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Jeolgam pandan",
             "Decisiones salvadas",
             "Decisoes salvas",
+        ],
+        ReplyStepUnreadable => [
+            "I could not get that step to go through, so I stopped here. Say if you want me to try again.",
+            "Zhe yi bu yizhi meineng zhixing, wo xian ting zai zheli. Xuyao de hua keyi rang wo zai shi yi ci.",
+            "Kono tejun wo umaku jikkou dekinakatta node, koko de tomemashita. Mou ichido tamesu baai wa itte kudasai.",
+            "I dangye-reul silhaeng-haji motaeseo yeogiseo meomchwosseoyo. Dasi sido-haryeomyeon malsseumhae juseyo.",
+            "No pude completar ese paso, asi que me detuve aqui. Dime si quieres que lo intente de nuevo.",
+            "Nao consegui concluir essa etapa, entao parei aqui. Diga se quer que eu tente de novo.",
         ],
     };
     rows[col(locale)]

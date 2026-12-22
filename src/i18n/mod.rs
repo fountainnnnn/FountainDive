@@ -445,6 +445,27 @@ msg_keys! {
     UsageFramesSkipped,
     UsageBytesAvoided,
     UsageDecisionsSaved,
+    // Local patch: the engine's own reply when the model's tool calls
+    // could not be read again and again.
+    ReplyStepUnreadable,
+}
+
+/// Local patch: the language the HUD shows, for the few words the engine
+/// itself says to the user in the reply card (the model writes the rest).
+/// Set wherever the HUD's language is set; until then, the system's.
+static UI_LOCALE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+pub fn set_ui_locale(locale: Locale) {
+    let index = Locale::ALL.iter().position(|l| *l == locale).unwrap_or(0) as u8;
+    UI_LOCALE.store(index, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn ui_locale() -> Locale {
+    let index = UI_LOCALE.load(std::sync::atomic::Ordering::Relaxed);
+    Locale::ALL
+        .get(usize::from(index))
+        .copied()
+        .unwrap_or_else(Locale::detect_system)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -505,8 +526,8 @@ mod tests {
     }
 
     #[test]
-    fn all_326_keys_have_clean_translations_and_ascii_fallbacks() {
-        assert_eq!(MsgKey::ALL.len(), 326);
+    fn all_327_keys_have_clean_translations_and_ascii_fallbacks() {
+        assert_eq!(MsgKey::ALL.len(), 327);
         for &key in MsgKey::ALL {
             let expected_slots = slots(I18nCatalog::new(Locale::En).text(key));
             for locale in Locale::ALL {

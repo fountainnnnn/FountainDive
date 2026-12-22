@@ -29,19 +29,68 @@ pub(super) async fn launch(intent: &str, target: &str) -> Result<(), ControlErro
                 other => ControlError::from(other),
             });
     }
-    let mut command = launcher(intent, target)?;
-    let status = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .status()
-        .await
-        .map_err(|err| DesktopError::Unavailable(err.to_string()))?;
+    run_bounded(intent, launcher(intent, target)?, LAUNCH_LIMIT).await
+}
+
+/// Local patch: a launch has a hard limit. Without one a launcher that never
+/// returned (an app that did not answer the raise) left the task with no
+/// result until the step deadline, a minute later. The child is killed when
+/// the limit passes and the step fails with words the model can act on.
+async fn run_bounded(
+    intent: &str,
+    mut command: Command,
+    limit: std::time::Duration,
+) -> Result<(), ControlError> {
+    let status = tokio::time::timeout(
+        limit,
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .map_err(|_| {
+        tracing::warn!(intent, "native launch did not finish in time");
+        DesktopError::Backend(format!(
+            "{intent} did not finish within {} s; look at the screen to see whether it opened",
+            limit.as_secs()
+        ))
+    })?
+    .map_err(|err| DesktopError::Unavailable(err.to_string()))?;
     if !status.success() {
         return Err(DesktopError::Backend(format!("{intent} failed: {status}")).into());
     }
     Ok(())
+}
+
+/// Local patch: the longest a native launch may take.
+const LAUNCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Local patch: the Apple-event timeout of the raise after `open -a`.
+#[cfg(any(target_os = "macos", test))]
+const RAISE_TIMEOUT_SECS: u32 = 3;
+
+/// Local patch: the macOS launch script. `open -a` decides success; the
+/// raise that follows (un-hide, bring a minimised window back) is best
+/// effort and bounded, so an app that is slow to answer Apple events can
+/// neither fail the launch nor hold it up.
+#[cfg(any(target_os = "macos", test))]
+fn mac_launch_script() -> String {
+    format!(
+        "app=\"$FOUNTAINDIVE_APP\"; \
+         if ! open -a \"$app\" 2>/dev/null; then \
+           hit=$(ls -d /Applications/*.app /System/Applications/*.app /System/Applications/Utilities/*.app \"$HOME\"/Applications/*.app 2>/dev/null \
+             | sed 's|.*/||; s|\\.app$||' | grep -i -F -- \"$app\" | awk '{{ print length, $0 }}' | sort -n | head -1 | cut -d' ' -f2-); \
+           [ -n \"$hit\" ] || {{ echo \"No app named $app\" >&2; exit 1; }}; \
+           app=\"$hit\"; open -a \"$app\" || exit 1; \
+         fi; \
+         /usr/bin/osascript -e 'on run argv' -e 'with timeout of {RAISE_TIMEOUT_SECS} seconds' \
+         -e 'tell application (item 1 of argv) to reopen' \
+         -e 'tell application (item 1 of argv) to activate' -e 'end timeout' -e 'end run' \"$app\" \
+         >/dev/null 2>&1 || true"
+    )
 }
 
 fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
@@ -99,20 +148,12 @@ fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
             // step (open -a alone leaves hidden or minimised windows behind).
             // No trailing sleep: the owner waits for the window to appear.
             command = Command::new("/bin/zsh");
-            command.env("FOUNTAINDIVE_APP", target).args([
-                "-c",
-                // Local patch: short names ("Brave", "Chrome") fall back to
-                // the installed app whose name contains them.
-                "app=\"$FOUNTAINDIVE_APP\"; \
-                 if ! open -a \"$app\" 2>/dev/null; then \
-                   hit=$(ls -d /Applications/*.app /System/Applications/*.app /System/Applications/Utilities/*.app \"$HOME\"/Applications/*.app 2>/dev/null \
-                     | sed 's|.*/||; s|\\.app$||' | grep -i -F -- \"$app\" | awk '{ print length, $0 }' | sort -n | head -1 | cut -d' ' -f2-); \
-                   [ -n \"$hit\" ] || { echo \"No app named $app\" >&2; exit 1; }; \
-                   app=\"$hit\"; open -a \"$app\" || exit 1; \
-                 fi; \
-                 /usr/bin/osascript -e 'on run argv' -e 'tell application (item 1 of argv) to reopen' \
-                 -e 'tell application (item 1 of argv) to activate' -e 'end run' \"$app\"",
-            ]);
+            // Local patch: short names ("Brave", "Chrome") fall back to the
+            // installed app whose name contains them.
+            command
+                .env("FOUNTAINDIVE_APP", target)
+                .arg("-c")
+                .arg(mac_launch_script());
         }
     }
     #[cfg(target_os = "windows")]
@@ -146,6 +187,40 @@ fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Local patch: the raise after `open -a` is bounded and best effort, so
+    /// it can neither hold a launch up nor fail it.
+    #[test]
+    fn mac_launch_raise_is_bounded_and_best_effort() {
+        let script = mac_launch_script();
+        assert!(script.contains(&format!("with timeout of {RAISE_TIMEOUT_SECS} seconds")));
+        assert!(script.contains("-e 'end timeout'"));
+        assert!(script.trim_end().ends_with("|| true"));
+        // Success still depends on open -a.
+        assert!(script.contains("open -a \"$app\" || exit 1"));
+        // Parse only (-n): nothing is run or opened.
+        if std::path::Path::new("/bin/zsh").exists() {
+            let parsed = std::process::Command::new("/bin/zsh")
+                .args(["-n", "-c", &script])
+                .status()
+                .unwrap();
+            assert!(parsed.success());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_launch_that_never_returns_fails_in_time_with_plain_words() {
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30");
+        let started = std::time::Instant::now();
+        let error = run_bounded("launch_app", command, std::time::Duration::from_millis(200))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(error.contains("did not finish"), "{error}");
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

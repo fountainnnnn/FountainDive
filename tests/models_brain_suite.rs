@@ -417,7 +417,7 @@ async fn missing_reasoning_or_malformed_batch_never_publishes_an_action() {
                 .chat(std::slice::from_ref(&delta), "tool_calls")
                 .await;
             if !missing {
-                for _ in 0..2 {
+                for _ in 1..REJECTED_REPLY_LIMIT {
                     let retry = Request::read(&listener).await;
                     let body = retry.json();
                     let messages = body["messages"].as_array().unwrap();
@@ -439,11 +439,18 @@ async fn missing_reasoning_or_malformed_batch_never_publishes_an_action() {
             context(),
             stream::iter([BrainInput::Text("test".into())]).boxed(),
         );
-        assert!(matches!(
-            out.next().await,
-            Some(Err(ModelError::Protocol(_)))
-        ));
-        assert!(out.next().await.is_none());
+        if missing {
+            assert!(matches!(
+                out.next().await,
+                Some(Err(ModelError::Protocol(_)))
+            ));
+            assert!(out.next().await.is_none());
+        } else {
+            // Local patch: a malformed batch goes back to the model until the
+            // limit, then the turn ends in plain words; nothing is published.
+            let events = out.try_collect::<Vec<_>>().await.unwrap();
+            assert_gave_up_in_plain_words(&events);
+        }
         server.await.unwrap();
     }
 }
@@ -1759,7 +1766,7 @@ async fn deepseek_prunes_only_after_a_valid_reply_and_preserves_reasoning() {
                 rejected
                     .chat(std::slice::from_ref(&invalid), "tool_calls")
                     .await;
-                for _ in 0..2 {
+                for _ in 1..REJECTED_REPLY_LIMIT {
                     let correction = Request::read(&listener).await;
                     assert_eq!(
                         correction.json()["messages"]
@@ -1776,8 +1783,21 @@ async fn deepseek_prunes_only_after_a_valid_reply_and_preserves_reasoning() {
             }
 
             let retry = Request::read(&listener).await;
-            committed.push(json!({"role":"user","content":"retry"}));
-            assert_eq!(retry.json()["messages"], json!(committed));
+            let messages = retry.json()["messages"].as_array().unwrap().clone();
+            if http_error {
+                committed.push(json!({"role":"user","content":"retry"}));
+                assert_eq!(messages, committed);
+            } else {
+                // Local patch: the turn that gave up on rejected calls stays in
+                // the conversation, ending with Dive's plain words; earlier
+                // turns and their reasoning are untouched.
+                assert_eq!(messages[..committed.len()], committed);
+                let words = &messages[messages.len() - 2];
+                assert_eq!(words["role"], "assistant");
+                assert!(words["tool_calls"].is_null());
+                assert_eq!(messages.last().unwrap(), &json!({"role":"user","content":"retry"}));
+                committed = messages;
+            }
             retry.chat(&reply, "stop").await;
             committed.push(assistant.clone());
         }
@@ -1793,18 +1813,17 @@ async fn deepseek_prunes_only_after_a_valid_reply_and_preserves_reasoning() {
     )
     .await;
     for (id, http_error) in [(3, true), (4, false)] {
-        let failure = model
+        let reply = model
             .open(
                 context(),
                 stream::iter([frame(id, 10, 8), BrainInput::Text("replace".into())]).boxed(),
             )
-            .try_next()
-            .await
-            .unwrap_err();
-        match failure {
-            ModelError::Transport(message) if http_error => assert_eq!(message, "HTTP 400"),
-            ModelError::Protocol(_) if !http_error => {}
-            other => panic!("unexpected reply error: {other:?}"),
+            .try_collect::<Vec<_>>()
+            .await;
+        match reply {
+            Err(ModelError::Transport(message)) if http_error => assert_eq!(message, "HTTP 400"),
+            Ok(events) if !http_error => assert_gave_up_in_plain_words(&events),
+            other => panic!("unexpected reply: {other:?}"),
         }
         run(&*model, vec![BrainInput::Text("retry".into())]).await;
     }
@@ -1890,23 +1909,41 @@ async fn rejects_invalid_desktop_coordinates_and_zero_clicks_before_ready() {
         let listener = bind().await;
         let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
         let server = tokio::spawn(async move {
-            for _ in 0..3 {
+            for _ in 0..REJECTED_REPLY_LIMIT {
                 Request::read(&listener)
                     .await
                     .chat(&[chat_tool("a", "click", &args.to_string())], "tool_calls")
                     .await;
             }
         });
-        let mut events = model.open(
-            context(),
-            stream::iter([BrainInput::Text("click".into())]).boxed(),
-        );
-        assert!(matches!(
-            events.try_next().await,
-            Err(ModelError::Protocol(_))
-        ));
+        let events = model
+            .open(
+                context(),
+                stream::iter([BrainInput::Text("click".into())]).boxed(),
+            )
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("a rejected call never ends the turn with an error");
+        assert_gave_up_in_plain_words(&events);
         server.await.unwrap();
     }
+}
+
+/// Local patch: rejected replies in one turn before Dive ends it in plain
+/// words (bounded exchange `Rejections::LIMIT`).
+const REJECTED_REPLY_LIMIT: usize = 5;
+
+/// Local patch: the turn ended with Dive's own plain words, not a parser
+/// message, and nothing ran.
+fn assert_gave_up_in_plain_words(events: &[BrainEvent]) {
+    use fountaindive::i18n::{I18nCatalog, MsgKey, ui_locale};
+    let words = I18nCatalog::new(ui_locale()).text(MsgKey::ReplyStepUnreadable);
+    assert!(
+        events.iter().any(|event| matches!(event, BrainEvent::TextDelta(text) if text == words)),
+        "{events:?}"
+    );
+    assert!(!events.iter().any(|event| matches!(event, BrainEvent::Update { .. })));
+    assert_eq!(events.last(), Some(&BrainEvent::Finished));
 }
 
 #[tokio::test]
@@ -2058,22 +2095,22 @@ async fn annotate_rejects_invalid_shape_batches() {
         let listener = bind().await;
         let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
         let server = tokio::spawn(async move {
-            for _ in 0..3 {
+            for _ in 0..REJECTED_REPLY_LIMIT {
                 Request::read(&listener)
                     .await
                     .chat(&[chat_tool("draw", "annotate", &arguments)], "tool_calls")
                     .await;
             }
         });
-        let mut events = model.open(
-            context(),
-            stream::iter([BrainInput::Text("show me".into())]).boxed(),
-        );
-        assert!(
-            matches!(events.try_next().await, Err(ModelError::Protocol(_))),
-            "{case}"
-        );
-        assert!(events.next().await.is_none(), "{case}");
+        let events = model
+            .open(
+                context(),
+                stream::iter([BrainInput::Text("show me".into())]).boxed(),
+            )
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert_gave_up_in_plain_words(&events);
         server.await.unwrap();
     }
 }
@@ -3768,7 +3805,8 @@ async fn grounded_chat_corrects_twice_or_fails_without_partial_dispatch() {
         )
         .unwrap();
         let server = tokio::spawn(async move {
-            for round in 0..3 {
+            let rounds = if correct { 3 } else { REJECTED_REPLY_LIMIT };
+            for round in 0..rounds {
                 let request = Request::read(&listener).await;
                 let body = request.json();
                 let click = body["tools"]
@@ -3818,8 +3856,13 @@ async fn grounded_chat_corrects_twice_or_fails_without_partial_dispatch() {
                 matches!(result,Ok(Some(BrainEvent::Update {envelope,update:Update::Ready(Action::Click {target: Target::Query(q),..})})) if envelope.seq==1 && q=="Save")
             );
         } else {
+            // Local patch: every mismatch goes back to the model; at the limit
+            // the turn ends in plain words and no click is dispatched.
+            let words = fountaindive::i18n::I18nCatalog::new(fountaindive::i18n::ui_locale())
+                .text(fountaindive::i18n::MsgKey::ReplyStepUnreadable);
             assert!(
-                matches!(result,Err(ModelError::Protocol(s)) if s.contains("TARGET_MODE_MISMATCH"))
+                matches!(&result, Ok(Some(BrainEvent::TextDelta(text))) if text == words),
+                "{result:?}"
             );
         }
     }
@@ -5808,4 +5851,76 @@ data: {"type":"message_stop"}
         "{out:?}"
     );
     server.await.unwrap();
+}
+
+/// Local patch: the logged failure. The model sent an action_block with an
+/// invented field (`count_tap`) again and again; the third rejection ended
+/// the task with the parser's message. Now each rejection goes back as the
+/// call's result, the second in a row takes action_block away with a note to
+/// send the steps one by one, and the single click that follows runs.
+#[tokio::test]
+async fn a_block_rejected_twice_is_withheld_and_the_task_goes_on_with_single_steps() {
+    use fountaindive::{
+        config::{AppConfig, EnvFileStore},
+        models::routing::build_models_for_app,
+    };
+    let listener = bind().await;
+    let app = AppConfig::from_toml_str(&format!(
+        r#"
+        version=1
+        [routing]
+        brain="chat"
+        [providers.chat]
+        kind="openai-compat"
+        model="fixture"
+        endpoint="http://{}/v1"
+        [control]
+        action_block_enabled=true
+    "#,
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let model = build_models_for_app(&app, &EnvFileStore::new(home.path().join("env")))
+        .unwrap()
+        .brain;
+    let bad = json!({"steps":[{"click":{"target":{"point":{"x":0.46,"y":0.69}},"count_tap":2}}]}).to_string();
+    let offers_block = |body: &Value| {
+        body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "action_block")
+    };
+    let server = tokio::spawn(async move {
+        let first = Request::read(&listener).await;
+        assert!(offers_block(&first.json()));
+        first.chat(&[chat_tool("b1", "action_block", &bad)], "tool_calls").await;
+        let second = Request::read(&listener).await;
+        let body = second.json();
+        assert!(offers_block(&body));
+        assert!(body["messages"].to_string().contains("count_tap"), "the refusal names the bad field");
+        second.chat(&[chat_tool("b2", "action_block", &bad)], "tool_calls").await;
+        let third = Request::read(&listener).await;
+        let body = third.json();
+        assert!(!offers_block(&body), "action_block is withheld after two rejections");
+        assert!(body["messages"].to_string().contains("separate tool calls"));
+        let click = json!({"target":{"point":{"x":0.46,"y":0.69}},"count":2}).to_string();
+        third.chat(&[chat_tool("c", "click", &click)], "tool_calls").await;
+        let fourth = Request::read(&listener).await;
+        assert!(!offers_block(&fourth.json()), "still withheld for the rest of the turn");
+        fourth.chat(&[json!({"content":"Renamed."})], "stop").await;
+    });
+    let events = run(
+        &*model,
+        vec![BrainInput::Text("rename the box".into()), tool_result("c")],
+    )
+    .await;
+    server.await.unwrap();
+    assert!(
+        matches!(events.as_slice(),
+            [BrainEvent::Update { envelope, .. }, BrainEvent::TextDelta(text), BrainEvent::Finished]
+                if envelope.command_id == "c" && text == "Renamed."),
+        "{events:?}"
+    );
 }

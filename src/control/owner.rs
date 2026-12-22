@@ -1186,6 +1186,7 @@ impl Owner {
             SetLocale(locale) => {
                 self.local_locale = locale;
                 self.overlay.set_locale(locale);
+                crate::i18n::set_ui_locale(locale);
             }
             SetHudAnchor(anchor) => {
                 self.local_anchor = anchor;
@@ -1480,7 +1481,9 @@ impl Owner {
                     Err(ControlError::Desktop(DesktopError::StaleObservation(_))) => {
                         Ok(self.nack("Stale observation"))
                     }
-                    result => result,
+                    // Local patch: inputs are released above; the model hears
+                    // that the step ran out of time and carries on.
+                    result => work::timed_out_for_model(result, reply.tool.is_some()),
                 };
                 self.finish_step(reply, approval, result);
             }
@@ -2015,6 +2018,20 @@ impl Owner {
         // goes back.
         let label = reply.tool.is_some() && !instant && !fragment;
         let last_step = self.block.as_ref().is_none_or(block::BlockRun::on_last_step);
+        // Local patch: a step the model is waiting on always reports back to
+        // it. The step's own deadline (plus a grace for a part that ignores
+        // it) ends it with a result the model sees, and the silent-model
+        // deadline waits for that result instead of pausing the task first.
+        // A launch that never returned left a task with no result for 60 s,
+        // and speech passed to the model meanwhile kept pushing that
+        // deadline back.
+        let step_deadline = work.ctx.deadline;
+        if reply.tool.is_some()
+            && let Some(brain) = self.dialogue.as_mut()
+            && let Some(silent) = brain.deadline
+        {
+            brain.deadline = Some(silent.max(step_deadline + 2 * work::STEP_REPORT_GRACE));
+        }
         self.active_command = reply.active_tool();
         self.job = Some(Box::pin(async move {
             let mut progress = None;
@@ -2154,8 +2171,8 @@ impl Owner {
                     }
                 }
                 Ok(result)
-            }
-            .await;
+            };
+            let result = work::bounded_step(result, step_deadline + work::STEP_REPORT_GRACE).await;
             if label
                 && (last_step
                     || !matches!(result, Ok(ResultMsg::Executed { .. } | ResultMsg::Verified(_))))
