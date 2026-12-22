@@ -14,7 +14,7 @@ How FountainDive captures the screen, handles permissions and listens on macOS. 
 - Build from source with the macOS 14 SDK or newer. The Objective-C bridge (`build.rs`) defaults to an `11.0` deployment target, matching the release workflow.
 - If you override `MACOSX_DEPLOYMENT_TARGET`, keep it below `14.0` to retain the runtime Quartz fallback on older systems.
 
-After each action FountainDive waits for the screen to change and then hold still before it takes the screenshot the model sees, and it tells the model whether anything changed. Changes that stay inside a display's menu bar strip (the top 38 points) are left out of that judgement, because menu bar extras such as clocks and CPU or network meters redraw on their own every second or so.
+After each action FountainDive waits for the screen to change and then hold still before it takes the screenshot the model sees, and it tells the model whether anything changed. Changes that stay inside a display's menu bar strip (the top 38 points) are left out of that judgement, because menu bar extras such as clocks and CPU or network meters redraw on their own every second or so. The wait lasts at most 1.5 s; when, after the action's effect appeared, the only thing still changing is a small animation repeating in one place (a spinner, a fading hint, at most a tenth of the screen), it lasts at most 0.9 s, and the result still says the screen was changing. A `wait` step of 1 s or more ends early once the screen has changed (since the screenshot the model last saw) and then shown no change for 0.5 s over two looks; a screen that does not change gets the whole wait.
 
 ## Speech while other apps play sound
 

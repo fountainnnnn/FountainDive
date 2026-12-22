@@ -86,13 +86,13 @@ fn typed_actions_and_blocks_share_argument_limits() {
 
 #[test]
 fn block_and_annotation_sizes_are_bounded() {
-    // Local patch: the block limit is 10 steps (was 3).
-    for n in [0, 1, 3, 10, 11] {
+    // Local patch: the block limit is 20 steps (was 3, then 10).
+    for n in [0, 1, 3, 10, 11, 16, 20, 21] {
         let steps = vec![ActionBlockStep::Wait { ms: 1 }; n];
         let wire = serde_json::to_value(&steps).unwrap();
         assert_eq!(
             serde_json::from_value::<ActionBlock>(wire).is_ok(),
-            (1..=10).contains(&n)
+            (1..=20).contains(&n)
         );
     }
     let shape = OverlayShape::Label {

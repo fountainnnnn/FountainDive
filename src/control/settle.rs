@@ -20,6 +20,98 @@ pub(super) const QUICK_LIMIT: Duration = Duration::from_millis(300);
 /// a page that finished loading) do not count as the action's effect.
 pub(super) const STALE_REFERENCE: Duration = Duration::from_millis(300);
 
+/// Local patch: the upper bound once the only thing still moving is a small
+/// animation in one place (a spinner, a blinking selection, a fading hint, a
+/// playing thumbnail). Such a screen never holds still, so every action
+/// that started one waited the full bound: 17 of 239 waits in one day's
+/// runs, 28 s in all.
+pub(super) const ANIMATION_LIMIT: Duration = Duration::from_millis(900);
+
+/// Local patch: tells a small animation repeating in one place from a screen
+/// that is still building up. It is fed the grid cells that differed between
+/// each pair of consecutive frames once the action's effect has appeared
+/// (`None` for a pair that did not differ). It reports an animation after
+/// [`InPlace::REPEATS`] changes in a row that each cover at most
+/// [`InPlace::MAX_SHARE`] of the screen and lie where the one before lay
+/// (their boxes overlap by at least half of the smaller one). A load or a
+/// window that is still opening changes in different or growing places, or
+/// over a large area, and keeps the full bound.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct InPlace {
+    last: Option<[usize; 4]>,
+    repeats: u32,
+}
+
+impl InPlace {
+    pub const REPEATS: u32 = 2;
+    /// Largest share of the screen, in grid cells, an animation may cover.
+    pub const MAX_SHARE: f64 = 0.10;
+
+    /// Feed one pair's changed cells; true once the change is an animation
+    /// in place.
+    pub fn observe(&mut self, cells: Option<[usize; 4]>) -> bool {
+        let area = |[l, t, r, b]: [usize; 4]| (r.saturating_sub(l) * b.saturating_sub(t)) as f64;
+        let grid = (crate::frame::GRID_WIDTH * crate::frame::GRID_HEIGHT) as f64;
+        let Some(now) = cells.filter(|c| area(*c) <= grid * Self::MAX_SHARE) else {
+            *self = Self::default();
+            return false;
+        };
+        let same_place = self.last.is_some_and(|before| {
+            let overlap = [
+                before[0].max(now[0]),
+                before[1].max(now[1]),
+                before[2].min(now[2]),
+                before[3].min(now[3]),
+            ];
+            overlap[2] > overlap[0]
+                && overlap[3] > overlap[1]
+                && area(overlap) * 2.0 >= area(before).min(area(now))
+        });
+        self.repeats = if same_place { self.repeats + 1 } else { 1 };
+        self.last = Some(now);
+        self.repeats >= Self::REPEATS
+    }
+}
+
+/// Local patch: waits at least this long end early once the screen has
+/// changed and held still; shorter ones (a pause between steps) just sleep.
+pub(super) const EARLY_WAIT_MIN: Duration = Duration::from_millis(1000);
+
+/// Local patch: when a long wait may end. The model waits for something to
+/// happen, nearly always a page or window to finish loading, so the wait
+/// ends once the screen has changed (from the frame the model last saw) and
+/// then shown no change for [`WaitWatch::QUIET`] over two looks in a row.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct WaitWatch {
+    changed_at: Option<Duration>,
+    quiet: u32,
+}
+
+impl WaitWatch {
+    pub const QUIET: Duration = Duration::from_millis(500);
+
+    /// Time between looks: at most eight captures in one wait, so the frames
+    /// the model's steps refer to stay in the desktop's history.
+    pub fn gap(total: Duration) -> Duration {
+        (total / 8).max(Duration::from_millis(250))
+    }
+
+    /// `moved`: the newest frame differs from the one before it. `at`: time
+    /// since the wait began. True when the wait can end.
+    pub fn observe(&mut self, moved: bool, at: Duration) -> bool {
+        if moved {
+            self.changed_at = Some(at);
+            self.quiet = 0;
+            return false;
+        }
+        let Some(changed_at) = self.changed_at else {
+            return false;
+        };
+        self.quiet += 1;
+        self.quiet >= 2 && at.saturating_sub(changed_at) >= Self::QUIET
+    }
+}
+
 /// How long to wait between captures while settling. Short at first, when most
 /// effects land, then longer so a slow effect costs few captures (at most ten
 /// in 1.5 s). `checks` counts captures since the screen began to change; the
@@ -215,6 +307,62 @@ mod tests {
             target: target.into(),
             expected_effect: String::new(),
         }
+    }
+
+    /// Local patch: a small change repeating in one place is an animation; a
+    /// large one, or one that moves or grows, is not.
+    #[test]
+    fn a_small_change_repeating_in_one_place_is_an_animation() {
+        let spinner = Some([10, 10, 20, 20]);
+        let mut watch = InPlace::default();
+        assert!(!watch.observe(spinner));
+        assert!(watch.observe(Some([11, 10, 21, 20])));
+        assert!(watch.observe(spinner));
+        // An unchanged pair or a big change starts over.
+        assert!(!watch.observe(None));
+        assert!(!watch.observe(spinner));
+        assert!(!watch.observe(Some([0, 0, 200, 100])));
+        assert!(!watch.observe(Some([0, 0, 200, 100])), "a large area is never an animation");
+        // A change that moves elsewhere (a page filling in) is not one.
+        let mut load = InPlace::default();
+        assert!(!load.observe(Some([0, 0, 30, 10])));
+        assert!(!load.observe(Some([0, 20, 30, 30])));
+        assert!(!load.observe(Some([0, 40, 30, 50])));
+        // Overlapping by less than half of the smaller box is not one place.
+        let mut slide = InPlace::default();
+        assert!(!slide.observe(Some([0, 0, 20, 20])));
+        assert!(!slide.observe(Some([15, 0, 35, 20])));
+        assert!(ANIMATION_LIMIT < DEFAULT_LIMIT);
+    }
+
+    /// Local patch: a long wait ends once the screen changed and then held
+    /// still for two looks and at least QUIET; never without a change.
+    #[test]
+    fn a_wait_ends_after_a_change_and_a_quiet_spell() {
+        let ms = Duration::from_millis;
+        let mut watch = WaitWatch::default();
+        assert!(!watch.observe(false, ms(250)));
+        assert!(!watch.observe(false, ms(500)), "nothing changed yet");
+        assert!(!watch.observe(true, ms(750)));
+        assert!(!watch.observe(false, ms(1000)));
+        assert!(watch.observe(false, ms(1250)));
+        // A change in between starts the quiet spell over.
+        let mut busy = WaitWatch::default();
+        assert!(!busy.observe(true, ms(250)));
+        assert!(!busy.observe(false, ms(500)));
+        assert!(!busy.observe(true, ms(750)));
+        assert!(!busy.observe(false, ms(1000)));
+        assert!(busy.observe(false, ms(1250)));
+        // Two quick looks are not enough without QUIET having passed.
+        let mut quick = WaitWatch::default();
+        assert!(!quick.observe(true, ms(100)));
+        assert!(!quick.observe(false, ms(200)));
+        assert!(!quick.observe(false, ms(300)));
+        assert!(quick.observe(false, ms(600)));
+        // At most eight looks in a wait, none closer than 250 ms.
+        assert_eq!(WaitWatch::gap(ms(3000)), ms(375));
+        assert_eq!(WaitWatch::gap(ms(1000)), ms(250));
+        assert_eq!(EARLY_WAIT_MIN, ms(1000));
     }
 
     #[test]

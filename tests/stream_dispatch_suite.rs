@@ -269,13 +269,18 @@ struct Run {
 }
 
 async fn run_block(stream_dispatch: bool, steps: Vec<Value>, end: End) -> (Arc<Harness>, Run) {
+    run_pieces(stream_dispatch, block_pieces(&steps), end).await
+}
+
+/// Local patch: stream an action_block call written as the given pieces.
+async fn run_pieces(stream_dispatch: bool, pieces: Vec<Value>, end: End) -> (Arc<Harness>, Run) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (io, handle) = owner(&listener, stream_dispatch).await;
     let first = watch_first_action(&io);
     let server = tokio::spawn(async move {
         let request = Request::read(&listener).await;
         let times = request
-            .stream(opening("blk", "action_block"), block_pieces(&steps), end)
+            .stream(opening("blk", "action_block"), pieces, end)
             .await;
         (times, answer_the_rest(listener))
     });
@@ -328,6 +333,25 @@ async fn streamed_steps_run_in_order_as_they_arrive_and_off_waits_for_the_whole_
     assert_eq!(results_on.len(), 1);
     assert_eq!(results_on[0]["tool_call_id"], "blk");
     assert!(results_on[0]["content"].as_str().unwrap().contains("completed"));
+}
+
+/// Local patch: a block whose steps the model wrote as one JSON string
+/// (`"steps":"[...]"`) runs whole, with streamed dispatch on or off. The
+/// scanner finds no step while it streams, so the checked block goes over
+/// once the call is complete. Before, it was refused and cost a model turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_whose_steps_are_json_text_runs_whole() {
+    let arguments = json!({"steps": Value::Array(letters()).to_string()}).to_string();
+    let (a, b) = arguments.split_at(arguments.len() / 2);
+    for on in [true, false] {
+        let (io, run) = run_pieces(on, vec![args(0, a), args(0, b)], End::Finish).await;
+        assert_eq!(typed_so_far(&io), ["a", "b", "c", "d", "e"], "stream dispatch {on}");
+        let (assistant, results) = exchange(&run.followup);
+        assert_eq!(assistant["tool_calls"][0]["id"], "blk");
+        assert_eq!(results.len(), 1);
+        let content = results[0]["content"].as_str().unwrap();
+        assert!(content.contains("completed"), "{content}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

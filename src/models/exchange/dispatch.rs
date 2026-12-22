@@ -356,6 +356,28 @@ impl Dispatch {
                 };
                 let open = self.open.as_ref().unwrap();
                 let handed = open.steps.len();
+                // Local patch: steps written as one JSON text are found only
+                // once the call is whole (the scanner sees a string). Nothing
+                // has run yet, so the checked block goes over as one call.
+                if handed == 0 {
+                    self.open = None;
+                    if self.ids.iter().any(|id| id == call.id) {
+                        self.halt(Stop::Invalid("Two tool calls had the same id".into()));
+                        return Ok(());
+                    }
+                    if !self.allowed(epoch) {
+                        return Ok(());
+                    }
+                    let block = ActionBlock::new(steps)
+                        .map_err(|e| ModelError::Protocol(e.to_string()))?;
+                    self.begin(epoch, events).await?;
+                    self.ids.push(call.id.to_owned());
+                    events
+                        .emit(scene.event(ctx, seq, call.id.to_owned(), Update::Block(block)))
+                        .await?;
+                    self.handed += 1;
+                    continue;
+                }
                 let raw = serde_json::from_str::<Value>(call.arguments)
                     .ok()
                     .and_then(|v| v["steps"].as_array().cloned())

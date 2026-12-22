@@ -118,7 +118,8 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         ),
         function(
             "drag",
-            "Drag from one target to another. After acting, inspect the updated screenshot before repeating.",
+            // Local patch: moving versus resizing, the commonest drag miss.
+            "Drag from one target to another. To move a shape, line or other item, start on its body or outline, away from the small handles at its corners, edge midpoints and line ends: a drag that starts on a handle resizes or reshapes it. After acting, inspect the updated screenshot before repeating.",
             json!({"from":target,"to":target}),
             &["from", "to"],
         ),
@@ -143,7 +144,8 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         ),
         function(
             "wait",
-            "Wait for a whole number of milliseconds",
+            // Local patch: long waits end once the screen has settled.
+            "Wait up to a whole number of milliseconds, for example for a page or window to load. A wait of 1000 ms or more ends early once the screen has changed and then held still, so ask for the longest it could need.",
             json!({"ms":{"type":"integer","minimum":0}}),
             &["ms"],
         ),
@@ -196,7 +198,8 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         ),
         function(
             "action_block",
-            "When blocks are enabled, propose 1 to 10 sequential steps. Use exactly one action per item. A review stops the sequence.",
+            // Local patch: the limit follows ActionBlock::MAX_STEPS.
+            &format!("When blocks are enabled, propose 1 to {} sequential steps. Use exactly one action per item. A review stops the sequence.", ActionBlock::MAX_STEPS),
             // Local patch: every step kind is a closed object with only its
             // declared fields, and a step has exactly one kind. The step
             // bodies used to be open objects, so nothing in the schema stopped
@@ -492,7 +495,7 @@ impl ActionBlock {
         let mut steps = Vec::new();
         loop {
             if steps.len() == Self::MAX_STEPS {
-                return Err(invalid("Expected 1 to 10 steps"));
+                return Err(invalid(format!("Expected 1 to {} steps", Self::MAX_STEPS)));
             }
             let (verb, arg) = rest.split_once(' ').ok_or_else(syntax)?;
             let (field, raw) = arg.trim_start().split_once('=').ok_or_else(syntax)?;
@@ -621,6 +624,31 @@ pub(in crate::models) fn gateway_update(
         .map_err(Into::into)
 }
 
+/// Local patch: a block whose steps came as JSON text (`"steps":"[{...}]"`,
+/// or a step written as `"{\"click\":...}"`) is read as the array or object
+/// that text holds. Models do this often: it was 4 of the 5 rejected calls in
+/// one day's runs, each cost a model turn, and after a rejection the model
+/// went back to one action per turn. Every step is still checked as before.
+fn steps_from_text(mut args: Value) -> Value {
+    let parsed = |text: &str| serde_json::from_str::<Value>(text.trim()).ok();
+    if let Some(steps) = args
+        .get("steps")
+        .and_then(Value::as_str)
+        .and_then(parsed)
+        .filter(Value::is_array)
+    {
+        args["steps"] = steps;
+    }
+    if let Some(items) = args.get_mut("steps").and_then(Value::as_array_mut) {
+        for item in items {
+            if let Some(step) = item.as_str().and_then(parsed).filter(Value::is_object) {
+                *item = step;
+            }
+        }
+    }
+    args
+}
+
 /// Check the raw object before the permissive legacy target parser can discard fields.
 pub(in crate::models) fn checked(
     motor: super::MotorMode,
@@ -628,6 +656,12 @@ pub(in crate::models) fn checked(
     args: Value,
     chat: bool,
 ) -> Result<(Update, FinishOnSuccess), ToolError> {
+    // Local patch: steps sent as JSON text are read as the steps they hold.
+    let args = if name == "action_block" {
+        steps_from_text(args)
+    } else {
+        args
+    };
     let validate = || -> Result<_, ToolError> {
         check_mode(motor, name, &args)?;
         let finish = match args.get("finish_on_success") {
@@ -892,8 +926,8 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
             // guessing; after two rejections it stopped using blocks for the
             // rest of a task and drew a diagram one action per turn.
             let detail = match &steps {
-                Value::Array(items) if items.is_empty() || items.len() > 10 => {
-                    format!("a block has 1 to 10 steps, not {}", items.len())
+                Value::Array(items) if items.is_empty() || items.len() > ActionBlock::MAX_STEPS => {
+                    format!("a block has 1 to {} steps, not {}", ActionBlock::MAX_STEPS, items.len())
                 }
                 Value::Array(items) => items
                     .iter()
@@ -1253,6 +1287,79 @@ mod tests {
         assert!(update("action_block", two).is_err());
     }
 
+    /// Local patch: the model wrote the steps as one JSON string (4 of the 5
+    /// rejected calls in a day's runs) or a step as a string. Both are read
+    /// as what they hold; each step is still checked, grounded mode still
+    /// refuses coordinates, and text that is not steps is still refused.
+    #[test]
+    fn steps_written_as_json_text_are_read_as_steps() {
+        let direct = super::super::MotorMode::Direct;
+        let steps = json!([
+            {"press_key":{"chord":["Command","D"]}},
+            {"drag":{"from":{"point":{"x":0.308,"y":0.688}},"to":{"point":{"x":0.512,"y":0.69}}}}
+        ]);
+        let as_text = json!({"steps": steps.to_string()});
+        let (Update::Block(block), _) = checked(direct, "action_block", as_text.clone(), true)
+            .unwrap_or_else(|e| panic!("{}", e.error))
+        else {
+            panic!("expected a block");
+        };
+        let (Update::Block(plain), _) =
+            checked(direct, "action_block", json!({"steps":steps}), true).ok().unwrap()
+        else {
+            panic!("expected a block");
+        };
+        assert_eq!(block, plain);
+        // Padded text and steps written one by one as text.
+        let padded = json!({"steps": format!("  {}\n", steps)});
+        assert!(checked(direct, "action_block", padded, true).is_ok());
+        let items = json!({"steps":[steps[0].to_string(), steps[1].clone()]});
+        let (Update::Block(mixed), _) = checked(direct, "action_block", items, true).ok().unwrap()
+        else {
+            panic!("expected a block");
+        };
+        assert_eq!(mixed, plain);
+        // Every step is still checked.
+        let invented = json!({"steps": json!([{"click":{"target":{"point":{"x":0.4,"y":0.6}},"count_tap":2}}]).to_string()});
+        let error = checked(direct, "action_block", invented, true).err().unwrap().error.to_string();
+        assert!(error.contains("count_tap") && error.contains("step 1"), "{error}");
+        assert!(
+            checked(super::super::MotorMode::Grounded, "action_block", as_text, true)
+                .err()
+                .unwrap()
+                .is_target_mismatch()
+        );
+        for bad in [json!({"steps":"click Save"}), json!({"steps":"{\"click\":{}}"}), json!({"steps":["oops"]})] {
+            assert!(checked(direct, "action_block", bad.clone(), true).is_err(), "{bad}");
+        }
+    }
+
+    /// Local patch: a block holds up to 20 steps (a five-row table took 16).
+    #[test]
+    fn a_block_holds_twenty_steps() {
+        let typed = |n: usize| json!({"steps":(1..=n).map(|i| json!({"type_text":{"text":i.to_string()}})).collect::<Vec<_>>()});
+        assert_eq!(ActionBlock::MAX_STEPS, 20);
+        let (Update::Block(block), _) =
+            checked(super::super::MotorMode::Direct, "action_block", typed(16), true).ok().unwrap()
+        else {
+            panic!("expected a block");
+        };
+        assert_eq!(block.steps().len(), 16);
+        assert!(checked(super::super::MotorMode::Direct, "action_block", typed(20), true).is_ok());
+        let error = checked(super::super::MotorMode::Direct, "action_block", typed(21), true)
+            .err()
+            .unwrap()
+            .error
+            .to_string();
+        assert!(error.contains("1 to 20 steps, not 21"), "{error}");
+        let block = declarations(super::super::MotorMode::Direct)
+            .into_iter()
+            .find(|tool| tool["name"] == "action_block")
+            .unwrap();
+        assert_eq!(block["parameters"]["properties"]["steps"]["maxItems"], 20);
+        assert!(block["description"].as_str().unwrap().contains("1 to 20"));
+    }
+
     #[test]
     fn only_bundling_tools_have_single_step_stand_ins() {
         assert!(single_steps_instead("action_block").is_some_and(|note| note.contains("separate tool calls")));
@@ -1569,8 +1676,8 @@ mod tests {
             checked(
                 super::super::MotorMode::Grounded,
                 "action_block",
-                // Local patch: the block limit is 10 steps; 11 is too many.
-                json!({"steps":(1..=11).map(|i| json!({"type_text":{"text":i.to_string()}})).collect::<Vec<_>>()}),
+                // Local patch: the block limit is 20 steps; 21 is too many.
+                json!({"steps":(1..=ActionBlock::MAX_STEPS + 1).map(|i| json!({"type_text":{"text":i.to_string()}})).collect::<Vec<_>>()}),
                 true,
             )
             .is_err()

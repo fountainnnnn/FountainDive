@@ -109,6 +109,82 @@ async fn standard_executes_in_order() {
     );
 }
 
+/// Local patch: a block holds 20 steps. Filling a five-row table took 16
+/// (text, Tab, text...); at 10 it was refused and sent again in three parts.
+/// Local patch: a desktop on which every input shows (typing does).
+struct Drawing(Arc<Harness>);
+impl DesktopBackend for Drawing {
+    fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+        self.0.observe(request)
+    }
+    fn apply(
+        &self,
+        id: u64,
+        p: Primitive,
+        token: CancellationToken,
+    ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+        self.0.pixel.fetch_add(13, Ordering::Relaxed);
+        self.0.apply(id, p, token)
+    }
+    fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+        self.0.events()
+    }
+    fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+        self.0.release_all_inputs()
+    }
+    fn capabilities(&self) -> Capabilities {
+        self.0.capabilities()
+    }
+}
+
+#[tokio::test]
+async fn a_sixteen_step_table_fill_runs_as_one_block() {
+    let io = Arc::new(Harness::default());
+    let h = start_control(
+        ControlConfig {
+            action_block_enabled: true,
+            ..config()
+        },
+        Arc::new(Drawing(io.clone())),
+        io.clone(),
+        None,
+        ModelBundle {
+            decider: Arc::new(NoopDecider),
+            brain: io.clone(),
+            motor: io.clone(),
+            speech: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(ActionBlock::MAX_STEPS, 20);
+    let steps: Vec<_> = (0..8)
+        .flat_map(|row| {
+            [
+                text(&format!("cell {row}")),
+                ActionBlockStep::PressKey { chord: vec!["Tab".into()] },
+            ]
+        })
+        .collect();
+    assert_eq!(steps.len(), 16);
+    assert_eq!(
+        submit(&h, steps).await,
+        ResultMsg::Block(BlockOutcome::Completed { completed_steps: 16 })
+    );
+    let applied = io.applied.lock().unwrap();
+    let typed: Vec<_> = applied
+        .iter()
+        .filter_map(|(_, p)| match p {
+            Primitive::Text(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(typed, (0..8).map(|row| format!("cell {row}")).collect::<Vec<_>>());
+    assert_eq!(applied.len(), 16);
+}
+
 #[tokio::test]
 async fn physical_review_only_authorizes_the_held_step() {
     for (mode, completed) in [

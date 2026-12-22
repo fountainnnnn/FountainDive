@@ -172,7 +172,9 @@ impl FrameSignature {
         }
     }
 
-    fn dirty(&self, other: &Self, bounds: Rect, raster: (u32, u32)) -> Option<Rect> {
+    /// Local patch: the grid cells that differ from `other`, as
+    /// `[left, top, right, bottom]` with right and bottom exclusive.
+    pub(crate) fn changed_cells(&self, other: &Self) -> Option<[usize; 4]> {
         if self.digest == other.digest && self.luma == other.luma {
             return None;
         }
@@ -186,6 +188,11 @@ impl FrameSignature {
                 bottom = bottom.max(y + 1);
             }
         }
+        (right > left).then_some([left, top, right, bottom])
+    }
+
+    fn dirty(&self, other: &Self, bounds: Rect, raster: (u32, u32)) -> Option<Rect> {
+        let [left, top, right, bottom] = self.changed_cells(other)?;
         // Map the actual source bins, including rounding at fractional scales.
         let axis = |lo: usize, hi: usize, size: u32, cells: usize, pixels: u32| {
             let scale = |n: u32| u64::from(n) * u64::from(size);

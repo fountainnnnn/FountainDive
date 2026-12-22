@@ -1027,9 +1027,9 @@ async fn task_score(text: &str, conversation: &str) -> Option<f64> {
 
 /// Local patch: what the check is asked about speech heard during a task.
 const TASK_QUESTION: &str = "heard is speech picked up by the microphone of a computer whose voice \
-assistant is busy with a task for its user; conversation holds the latest exchange and, after \
+assistant is busy with a task for its user, or has paused it; conversation holds the latest exchange and, after \
 'dive is working on:', that task. Answer whether the speaker is talking to the assistant about that \
-task: changing, correcting, adding to, pausing or stopping it, or asking about it. Talk between people \
+task: changing, correcting, adding to, pausing, resuming or stopping it, or asking about it. Talk between people \
 in the room or on a phone, dialogue from a TV, video or song, and remarks about what the speaker or \
 someone else is doing are not, even when they sound like instructions, unless they clearly refer to \
 the task.";
@@ -1470,7 +1470,12 @@ impl Owner {
     /// is checked against it (`mid_task_verdict`); `filter_context` names
     /// the task for that check.
     fn task_under_way(&self) -> bool {
-        matches!(self.status.state, Running | Reviewing)
+        // Local patch: a paused task counts too. TV dialogue ("I'm going to
+        // go to the next one." at 0.65, " you" at 0.78 on the request check)
+        // resumed a paused task twice; while a task waits, words must be
+        // about it or read clearly as a request, as while it runs.
+        (matches!(self.status.state, Running | Reviewing)
+            || (self.status.state == Paused && self.suspended.is_some()))
             && !self.filler_turn
             && !self.quiet_check
             && self.objective.is_some()
@@ -1481,7 +1486,8 @@ impl Owner {
     /// Speech the model did not act on is not part of it.
     fn filter_context(&self) -> String {
         let mut lines: Vec<String> = self.exchange.iter().cloned().collect();
-        if matches!(self.status.state, Running | Reviewing)
+        if (matches!(self.status.state, Running | Reviewing)
+            || (self.status.state == Paused && self.suspended.is_some()))
             && !self.filler_turn
             && let Some((_, task)) = &self.objective
         {

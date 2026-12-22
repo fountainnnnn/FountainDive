@@ -12,9 +12,11 @@ use crate::{desktop::MouseButton, models::Target, overlay::PreviewGeometry};
 pub struct ActionBlock(Vec<ActionBlockStep>);
 
 impl ActionBlock {
-    // Local patch: was 3. Ten known steps in one decision (a whole drawing
+    // Local patch: was 3. Known steps in one decision (a whole drawing
     // stroke set, a form) cut model round trips, the main cost per action.
-    pub const MAX_STEPS: usize = 10;
+    // Local patch: was 10. Filling a five-row table took 16 steps; the
+    // block was refused and sent again in three parts (two extra turns).
+    pub const MAX_STEPS: usize = 20;
 
     pub fn new(steps: Vec<ActionBlockStep>) -> Result<Self, ControlError> {
         let block = Self(steps);

@@ -241,8 +241,16 @@ impl Work {
         let mut stable = false;
         let mut captures = 1;
         let mut checks = moved.then_some(0);
+        // Local patch: a small animation in one place ends the wait sooner.
+        let mut in_place = super::settle::InPlace::default();
+        let mut animating = false;
         loop {
             let elapsed = started.elapsed();
+            let limit = if animating {
+                limit.min(super::settle::ANIMATION_LIMIT)
+            } else {
+                limit
+            };
             let done = if moved {
                 !needs_stable || stable || elapsed >= limit
             } else {
@@ -262,6 +270,11 @@ impl Work {
             let next_sig = FrameSignature::new(&next.frame);
             if let Some(count) = checks.as_mut() {
                 stable = !changed(&frame, &sig, &next, &next_sig);
+                // Local patch: scrolling keeps its full bound; a scroll
+                // animation repaints the same area by design.
+                animating = !stable
+                    && plan.expect == super::settle::Expect::Visible
+                    && in_place.observe(sig.changed_cells(&next_sig));
                 *count += 1;
             } else if changed(&plan.reference, &reference_sig, &next, &next_sig) {
                 moved = true;
@@ -281,12 +294,61 @@ impl Work {
             expect = ?plan.expect,
             changed = settled.changed,
             still_changing = settled.still_changing,
+            animating,
             waited_ms = settled.waited.as_millis() as u64,
             captures,
             "post-action frame"
         );
         self.settled = Some(settled);
         Ok(frame)
+    }
+
+    /// Local patch: a long wait ends early once the screen has changed and
+    /// then held still (see [`super::settle::WaitWatch`]); a screen that does
+    /// not change, or never stops changing, gets the whole wait. Every wait in
+    /// one day's runs was for a page to load (seven of 3 s, two of 3.5 s
+    /// inside blocks), and pages often finished well before.
+    async fn wait_for_screen(&mut self, until: Instant) -> Result<(), ControlError> {
+        use crate::frame::{FrameSignature, changed};
+        let started = Instant::now();
+        let total = until.saturating_duration_since(started);
+        let gap = super::settle::WaitWatch::gap(total);
+        // The screen the model last saw, so a change since then counts.
+        let mut previous = match self.last.clone() {
+            Some(frame) => frame,
+            None => self.capture_raw(self.capture_request.clone(), None).await?,
+        };
+        let mut previous_sig = FrameSignature::new(&previous.frame);
+        let mut watch = super::settle::WaitWatch::default();
+        loop {
+            let now = Instant::now();
+            if now >= until {
+                break;
+            }
+            self.wait(async {
+                tokio::time::sleep(gap.min(until - now)).await;
+                Ok::<_, ModelError>(())
+            })
+            .await?;
+            if Instant::now() >= until {
+                break;
+            }
+            let next = self.capture_raw(self.capture_request.clone(), None).await?;
+            let next_sig = FrameSignature::new(&next.frame);
+            let moved = changed(&previous, &previous_sig, &next, &next_sig);
+            if watch.observe(moved, started.elapsed()) {
+                tracing::debug!(
+                    asked_ms = total.as_millis() as u64,
+                    waited_ms = started.elapsed().as_millis() as u64,
+                    "wait ended once the screen held still"
+                );
+                self.last = Some(next);
+                return Ok(());
+            }
+            previous = next;
+            previous_sig = next_sig;
+        }
+        Ok(())
     }
 
     pub(super) async fn apply_now(
@@ -564,11 +626,15 @@ impl Work {
             let until = started_at
                 .checked_add(delay)
                 .ok_or_else(|| ControlError::InvalidRequest("Invalid wait".into()))?;
-            self.wait(async {
-                tokio::time::sleep_until(until).await;
-                Ok::<_, ModelError>(())
-            })
-            .await?;
+            if delay >= super::settle::EARLY_WAIT_MIN && !instant {
+                self.wait_for_screen(until).await?;
+            } else {
+                self.wait(async {
+                    tokio::time::sleep_until(until).await;
+                    Ok::<_, ModelError>(())
+                })
+                .await?;
+            }
             let observation_id = self
                 .last
                 .as_ref()

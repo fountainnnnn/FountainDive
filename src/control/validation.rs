@@ -218,7 +218,8 @@ impl ControlValidation {
     pub fn action_block(block: &ActionBlock) -> Result<(), ControlError> {
         require(
             (1..=ActionBlock::MAX_STEPS).contains(&block.steps().len()),
-            "Expected 1 to 10 steps",
+            // Local patch: the limit is ActionBlock::MAX_STEPS.
+            &format!("Expected 1 to {} steps", ActionBlock::MAX_STEPS),
         )?;
         block
             .steps()

@@ -6693,6 +6693,48 @@ async fn room_dialogue_during_a_task_stays_out_but_a_correction_gets_through() {
     control.stop().await.unwrap();
 }
 
+/// Local patch: while a task is paused, room dialogue that reads like a
+/// request does not resume it; words about the task do.
+#[tokio::test]
+async fn room_dialogue_does_not_resume_a_paused_task_but_words_about_it_do() {
+    let recorder = Recorder::listening(false);
+    let io = &recorder.io;
+    let control = wake_control(&recorder).await;
+    recorder
+        .recognition
+        .push(Ok(fountaindive::models::SpeechEvent::Final("Dive, draw a red box".into())));
+    until_inputs(io, 2).await;
+    let (_, events) = io.brains.lock().unwrap()[0].clone();
+    events
+        .unbounded_send(BrainEvent::Update {
+            envelope: envelope(&control.status().await.unwrap()),
+            update: Update::Ready(Action::Text("slow".into())),
+        })
+        .unwrap();
+    until_logged(io, "holding").await;
+    recorder
+        .recognition
+        .push(Ok(fountaindive::models::SpeechEvent::Final("Wait.".into())));
+    until_state(&control, SessionState::Paused).await;
+
+    recorder.recognition.push(Ok(fountaindive::models::SpeechEvent::Final(
+        "I'm going to go to the next one. #mid #offtask".into(),
+    )));
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+    assert!(
+        !spoken(io).iter().any(|text| text.contains("next one")),
+        "{:?}",
+        spoken(io)
+    );
+
+    recorder.recognition.push(Ok(fountaindive::models::SpeechEvent::Final(
+        "Okay, carry on with the box. #mid #ontask".into(),
+    )));
+    until_spoken(io, "carry on with the box").await;
+    control.stop().await.unwrap();
+}
+
 /// Local patch: room speech heard while a typed task's first model request
 /// is still out, and judged not for Dive, never ends, cancels or replaces
 /// that request: the model's reply still arrives and the task ends on it.

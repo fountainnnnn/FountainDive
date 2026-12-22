@@ -420,3 +420,136 @@ async fn a_script_result_comes_with_a_frame_taken_after_it_ran() {
     // fixed 600 ms sleep is gone too).
     assert!(ran.took < Duration::from_millis(500), "{:?}", ran.took);
 }
+
+/// Local patch: a screen whose content changes on a timer, not on input:
+/// a page that finishes loading at `ready`, and from the first input on an
+/// optional square that changes on every capture (an animation in place
+/// when small, a busy screen when large).
+struct TimedDesktop {
+    io: Arc<Harness>,
+    ready: Mutex<Option<Instant>>,
+    flicker: Option<u32>,
+    inputs: std::sync::atomic::AtomicUsize,
+    frames: std::sync::atomic::AtomicU32,
+}
+
+impl TimedDesktop {
+    fn new(io: &Arc<Harness>, flicker: Option<u32>) -> Arc<Self> {
+        Arc::new(Self {
+            io: io.clone(),
+            ready: Mutex::default(),
+            flicker,
+            inputs: Default::default(),
+            frames: Default::default(),
+        })
+    }
+}
+
+impl DesktopBackend for TimedDesktop {
+    fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+        Box::pin(async move {
+            let mut observation = self.io.observe(request).await?;
+            let mut frame = (*observation.frame).clone();
+            let loaded = self.ready.lock().unwrap().is_some_and(|at| Instant::now() >= at);
+            if loaded || self.inputs.load(Ordering::Relaxed) > 0 {
+                // The page, or the action's effect: the block `drawn` checks.
+                for x in 0..8 {
+                    for y in 0..8 {
+                        frame.get_pixel_mut(4 + x, 13 + y).0 = [255, 255, 255, 255];
+                    }
+                }
+            }
+            if let Some(size) = self.flicker.filter(|_| self.inputs.load(Ordering::Relaxed) > 0) {
+                let shade = 40 + 30 * (self.frames.fetch_add(1, Ordering::Relaxed) % 4) as u8;
+                for x in 0..size {
+                    for y in 0..size.min(40) {
+                        frame.get_pixel_mut(20 + x, 4 + y).0 = [shade, shade, shade, 255];
+                    }
+                }
+            }
+            observation.frame = Arc::new(frame);
+            Ok(observation)
+        })
+    }
+
+    fn apply(
+        &self,
+        id: u64,
+        primitive: Primitive,
+        token: tokio_util::sync::CancellationToken,
+    ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+        Box::pin(async move {
+            let receipt = self.io.apply(id, primitive, token).await?;
+            self.inputs.fetch_add(1, Ordering::Relaxed);
+            Ok(receipt)
+        })
+    }
+
+    fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+        DesktopBackend::events(self.io.as_ref())
+    }
+
+    fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+        self.io.release_all_inputs()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.io.capabilities()
+    }
+}
+
+/// Local patch: every wait in a day's runs was for a page to load (3 s or
+/// 3.5 s). A long wait now ends once the screen has changed and held still;
+/// a screen that does not change still gets the whole wait, and short waits
+/// between steps are plain sleeps.
+#[tokio::test(start_paused = true)]
+async fn a_long_wait_ends_once_the_page_has_loaded_and_held_still() {
+    let io = Arc::new(Harness::default());
+    let desktop = TimedDesktop::new(&io, None);
+    let control = start(&io, desktop.clone(), Duration::from_millis(1500)).await;
+    *desktop.ready.lock().unwrap() = Some(Instant::now() + Duration::from_millis(600));
+    let captures = io.captures.load(Ordering::Relaxed);
+    let loaded = step(&io, &control, Update::Ready(Action::Wait(Duration::from_secs(3)))).await;
+    assert!(matches!(loaded.result, ResultMsg::Executed { .. }), "{:?}", loaded.result);
+    assert!(drawn(&loaded.frame), "the frame shows the loaded page");
+    assert!(loaded.took >= Duration::from_millis(600), "{:?}", loaded.took);
+    assert!(loaded.took < Duration::from_millis(2000), "{:?}", loaded.took);
+    // A few looks, well inside the desktop's history of 16 frames.
+    assert!(io.captures.load(Ordering::Relaxed) - captures <= 9);
+
+    // Nothing changes: the whole wait, as asked.
+    let still = step(&io, &control, Update::Ready(Action::Wait(Duration::from_secs(3)))).await;
+    assert!(still.took >= Duration::from_secs(3), "{:?}", still.took);
+    assert!(still.took < Duration::from_millis(3200), "{:?}", still.took);
+
+    // A short wait is a plain sleep: one capture for the result, no looks.
+    let captures = io.captures.load(Ordering::Relaxed);
+    let short = step(&io, &control, Update::Ready(Action::Wait(Duration::from_millis(800)))).await;
+    assert!(short.took >= Duration::from_millis(800), "{:?}", short.took);
+    assert_eq!(io.captures.load(Ordering::Relaxed), captures + 1);
+}
+
+/// Local patch: after the action's effect appeared, a small animation that
+/// keeps repeating in one place ends the wait at ANIMATION_LIMIT (0.9 s)
+/// instead of the full bound; the result still says the screen was
+/// changing. A large area that keeps changing keeps the full bound.
+#[tokio::test(start_paused = true)]
+async fn a_small_animation_in_one_place_ends_the_settle_wait_sooner() {
+    let io = Arc::new(Harness::default());
+    let desktop = TimedDesktop::new(&io, Some(6));
+    let control = start(&io, desktop, Duration::from_millis(1500)).await;
+    let spinner = step(&io, &control, key(&["Cmd", "N"])).await;
+    assert!(drawn(&spinner.frame));
+    let effect = spinner.effect.unwrap();
+    assert_eq!(effect.screen_changed, Some(true));
+    assert!(effect.still_changing, "the screen was still moving");
+    assert!(spinner.took >= Duration::from_millis(900), "{:?}", spinner.took);
+    assert!(spinner.took < Duration::from_millis(1200), "{:?}", spinner.took);
+
+    let io = Arc::new(Harness::default());
+    let desktop = TimedDesktop::new(&io, Some(40));
+    let control = start(&io, desktop, Duration::from_millis(1500)).await;
+    let busy = step(&io, &control, key(&["Cmd", "N"])).await;
+    assert!(busy.effect.unwrap().still_changing);
+    assert!(busy.took >= Duration::from_millis(1500), "{:?}", busy.took);
+}
