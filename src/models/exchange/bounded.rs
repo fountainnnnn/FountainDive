@@ -270,21 +270,24 @@ fn verified_finish(
     };
     match call.name.as_str() {
         "semantic_action" => {
-            let ResultMsg::Verified(Evidence {
-                verdict: Verdict::Confirmed { reason },
-                ..
-            }) = result
-            else {
+            let ResultMsg::Verified(Evidence { verdict, .. }) = result else {
                 return false;
             };
             let intent = args["intent"].as_str().unwrap_or_default().to_ascii_lowercase();
             let target = args["target"].as_str().unwrap_or_default();
-            match intent.as_str() {
-                "run_shell" | "applescript" => reason.trim().is_empty(),
-                "launch_app" => effect
+            match (intent.as_str(), verdict) {
+                ("run_shell" | "applescript", Verdict::Confirmed { reason }) => {
+                    reason.trim().is_empty()
+                }
+                // Local patch: a launch is confirmed by the app in front
+                // afterwards, which Dive checks itself. The screen verifier says
+                // "uncertain" when it is off or cannot tell, and that kept every
+                // launch from finishing (two of two in the logs went back).
+                // Only a verifier that saw it fail overrules the app in front.
+                ("launch_app", Verdict::Confirmed { .. } | Verdict::Uncertain { .. }) => effect
                     .and_then(|effect| effect.front_app.as_deref())
                     .is_some_and(|front| crate::control::same_app(front, target)),
-                "focus_window" => true,
+                ("focus_window", Verdict::Confirmed { .. }) => true,
                 _ => false,
             }
         }

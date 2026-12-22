@@ -311,7 +311,7 @@ pub(in crate::models) fn allow_finish_on_success(tools: &mut [Value]) {
             // Dive can confirm ends the task without another model turn.
             tool["parameters"]["properties"]["finish_on_success"] = json!({
                 "type":"boolean",
-                "description":"Set true only when this step completes the user's whole request, and put what you will tell the user afterwards in closing. If Dive confirms the step worked (a command or AppleScript that exited successfully and printed nothing, the launched app in front, the window focused, every step of a block done), it shows closing and the task ends with no further turn; otherwise the result comes back to you as usual. Never use it when your answer depends on what the step returns (read_url, read_screen, a command whose output you need)."
+                "description":"Set true on the step that completes the user's whole request, and put what you will tell the user afterwards in closing; what you learned in earlier steps can go in closing. If Dive confirms the step worked (a command or AppleScript that exited successfully and printed nothing, the launched app in front, the window focused, every step of a block done), it shows closing and the task ends with no further turn; otherwise the result comes back to you as usual. Dive checks a command by its exit status, so on this step leave out listings, cat or echo added only to check it: any output sends the result back to you. Never use it when your answer depends on what this step returns (read_url, read_screen, a command whose output you need)."
             });
             tool["parameters"]["properties"]["closing"] = json!({
                 "type":"string",

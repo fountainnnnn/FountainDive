@@ -406,10 +406,12 @@ async fn read_url(target: &str) -> Result<(bool, String), ControlError> {
 
 /// Local patch: the page's main content as text (the `<main>` element, or an
 /// element marked as the main content, when there is one), one window of it
-/// with its place in the whole, and the links in that content.
+/// with its place in the whole, and the links in that window. Links come from
+/// the part being read, so reading on (`URL @N`) also reaches the links
+/// further down a long listing, not the first ones again.
 fn page_reading(base: &Url, html: &str, from: usize) -> String {
     let main = main_content(html);
-    let text = html_text(main);
+    let (text, anchors) = html_text_marked(main);
     let total = text.chars().count();
     let from = from.min(total);
     let window: String = text.chars().skip(from).take(PAGE_WINDOW).collect();
@@ -424,9 +426,12 @@ fn page_reading(base: &Url, html: &str, from: usize) -> String {
             total - end
         ));
     }
-    let links = page_links(base, main);
+    let in_window = |at: usize| at >= from && (at < end || (at == end && end == total));
+    let links = page_links(base, main, &anchors, in_window);
     if !links.is_empty() {
-        out.push_str("\n[links in the content: text -> address]");
+        out.push_str(&format!(
+            "\n[links in characters {from}-{end}: text -> address]"
+        ));
         for (label, href) in links {
             out.push_str(&format!("\n{label} -> {href}"));
         }
@@ -451,17 +456,26 @@ fn main_content(html: &str) -> &str {
     html
 }
 
-fn page_links(base: &Url, html: &str) -> Vec<(String, String)> {
+/// `anchors`: each `<a` tag's byte position in `html` and the character in
+/// the page text where it stands; `keep` picks the characters wanted.
+fn page_links(
+    base: &Url,
+    html: &str,
+    anchors: &[(usize, usize)],
+    keep: impl Fn(usize) -> bool,
+) -> Vec<(String, String)> {
     let lower = html.to_ascii_lowercase();
     let mut seen = std::collections::HashSet::new();
     let mut links = Vec::new();
-    let mut i = 0;
-    while links.len() < PAGE_LINKS {
-        let Some(at) = lower[i..].find("<a ") else { break };
-        let open = i + at;
-        let Some(close) = lower[open..].find('>').map(|n| open + n) else { break };
+    for &(open, at) in anchors {
+        if links.len() >= PAGE_LINKS {
+            break;
+        }
+        if !keep(at) {
+            continue;
+        }
+        let Some(close) = lower[open..].find('>').map(|n| open + n) else { continue };
         let end = lower[close..].find("</a").map_or(close, |n| close + n);
-        i = end.max(close) + 1;
         let tag = &html[open..close];
         let Some(href) = attribute(tag, "href") else { continue };
         if href.starts_with('#') || href.starts_with("javascript:") || href.starts_with("mailto:") {
@@ -501,42 +515,84 @@ fn cap(mut text: String) -> String {
 /// Crude HTML to text: drop script/style blocks and tags, decode a few
 /// entities, squeeze whitespace.
 fn html_text(html: &str) -> String {
-    let mut out = String::with_capacity(html.len() / 3);
+    html_text_marked(html).0
+}
+
+fn decode_entities(text: &str) -> String {
+    text.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+}
+
+/// `html_text`, plus where each link (`<a` tag outside script and style
+/// blocks) stands: its byte position in `html` and its character position in
+/// the text.
+fn html_text_marked(html: &str) -> (String, Vec<(usize, usize)>) {
+    let mut raw = String::with_capacity(html.len() / 3);
+    let mut marks = Vec::new();
     let lower = html.to_ascii_lowercase();
     let mut i = 0;
     let bytes = html.as_bytes();
     while i < bytes.len() {
         if bytes[i] == b'<' {
+            let mut skipped = false;
             for skip in ["script", "style", "noscript", "svg"] {
                 if lower[i + 1..].starts_with(skip) {
                     let close = format!("</{skip}");
                     if let Some(end) = lower[i..].find(&close) {
                         i += end;
                     }
+                    skipped = true;
                     break;
                 }
+            }
+            if !skipped
+                && lower[i + 1..].starts_with('a')
+                && lower[i + 2..].starts_with(|c: char| c.is_ascii_whitespace())
+            {
+                marks.push((i, raw.len()));
             }
             match html[i..].find('>') {
                 Some(end) => {
                     i += end + 1;
-                    out.push(' ');
+                    raw.push(' ');
                 }
                 None => break,
             }
         } else {
             let next = html[i..].find('<').map_or(html.len(), |n| i + n);
-            out.push_str(&html[i..next]);
+            raw.push_str(&decode_entities(&html[i..next]));
             i = next;
         }
     }
-    let out = out
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'");
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    // Squeeze whitespace and move each mark to its place in the result.
+    let mut text = String::with_capacity(raw.len());
+    let mut chars = 0usize;
+    let mut gap = false;
+    let mut pending = marks.iter().map(|&(_, at)| at).peekable();
+    let mut positions = Vec::with_capacity(marks.len());
+    for (at, c) in raw.char_indices() {
+        while pending.next_if(|&mark| mark <= at).is_some() {
+            positions.push(chars + usize::from(gap && chars > 0));
+        }
+        if c.is_whitespace() {
+            gap = true;
+            continue;
+        }
+        if gap && chars > 0 {
+            text.push(' ');
+            chars += 1;
+        }
+        gap = false;
+        text.push(c);
+        chars += 1;
+    }
+    positions.extend(pending.map(|_| chars));
+    let marks = marks.into_iter().zip(positions).map(|((open, _), at)| (open, at)).collect();
+    (text, marks)
 }
 
 #[cfg(test)]
@@ -568,5 +624,34 @@ mod page_tests {
         let rest = page_reading(&base, &long, 2 * PAGE_WINDOW);
         assert!(!rest.contains("reads on"));
         assert_eq!(page_reading(&base, &long, usize::MAX).contains("characters 49999-49999"), true);
+    }
+
+    // Local patch: reading on lists the links in the part being read, so the
+    // entries further down a long listing can be followed too.
+    #[test]
+    fn reading_on_lists_the_links_further_down_the_page() {
+        let base = Url::parse("https://example.org/list/").unwrap();
+        let entries: String = (0..400)
+            .map(|n| format!("<p><a href=\"/item/{n}\">Entry {n}</a> {}</p>", "detail ".repeat(20)))
+            .collect();
+        let html = format!("<main>{entries}</main>");
+        let first = page_reading(&base, &html, 0);
+        assert!(first.contains("Entry 0 -> https://example.org/item/0"), "{}", &first[..200]);
+        assert!(!first.contains("/item/399"));
+        let total = html_text(&html).chars().count();
+        let last = page_reading(&base, &html, total - 500);
+        assert!(last.contains("Entry 399 -> https://example.org/item/399"));
+        assert!(!last.contains("https://example.org/item/0\n"));
+        assert!(!last.contains("Entry 0 ->"));
+    }
+
+    #[test]
+    fn link_positions_match_the_text_and_skip_scripts() {
+        let html = "<p>One  &amp; two</p>\n<a href=\"/a\">Alpha</a><script>var s='<a href=x>';</script> <A\nhref='/b'>Beta</A>";
+        let (text, marks) = html_text_marked(html);
+        assert_eq!(text, "One & two Alpha Beta");
+        let at: Vec<&str> = marks.iter().map(|&(_, at)| &text[at..]).collect();
+        assert_eq!(at, ["Alpha Beta", "Beta"]);
+        assert_eq!(html_text("<b>a</b>&nbsp;b"), "a b");
     }
 }

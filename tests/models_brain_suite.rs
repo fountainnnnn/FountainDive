@@ -2720,6 +2720,69 @@ async fn only_the_requested_success_kind_can_finish_a_single_action() {
     }
 }
 
+// Local patch: a launch finishes on the app Dive sees in front, also when
+// the screen verifier is off and reports uncertain; a verifier that saw it
+// fail, or another app in front, sends the result back to the model.
+#[tokio::test]
+async fn a_launch_finishes_on_the_app_in_front_unless_the_verifier_saw_it_fail() {
+    use fountaindive::{
+        control::{ActionEffect, Evidence},
+        models::Verdict,
+    };
+    let verified = |verdict| {
+        ResultMsg::Verified(Evidence {
+            observation_id: 43,
+            verdict,
+            elapsed: Duration::ZERO,
+        })
+    };
+    let uncertain = || Verdict::Uncertain { reason: "Verification disabled".into() };
+    for (front, verdict, finish) in [
+        (Some("Chess"), uncertain(), true),
+        (Some("Chess"), Verdict::Confirmed { reason: "changed".into() }, true),
+        (Some("Chess"), Verdict::Contradicted { reason: "no window".into() }, false),
+        (Some("Notes"), uncertain(), false),
+        (None, uncertain(), false),
+    ] {
+        let args = json!({"intent":"launch_app","target":"Chess","expected_effect":"open","finish_on_success":true,"closing":"Done."});
+        let listener = bind().await;
+        let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
+        let server = tokio::spawn(async move {
+            Request::read(&listener)
+                .await
+                .chat(&[chat_tool("t", "semantic_action", &args.to_string())], "tool_calls")
+                .await;
+            if !finish {
+                let next = Request::read(&listener).await;
+                assert_eq!(next.json()["messages"][2]["tool_call_id"], "t");
+                next.chat(&[json!({"content":"checked"})], "stop").await;
+            }
+        });
+        let effect = ActionEffect {
+            front_app: front.map(str::to_owned),
+            ..ActionEffect::default()
+        };
+        let events = run(
+            &*model,
+            vec![
+                BrainInput::Text("go".into()),
+                BrainInput::ToolResult {
+                    effect: Some(effect),
+                    command_id: "t".into(),
+                    result: verified(verdict),
+                },
+            ],
+        )
+        .await;
+        assert_eq!(events.len(), 3, "{front:?} {finish}");
+        let last_text = &events[events.len() - 2];
+        let expected = if finish { "Done." } else { "checked" };
+        assert_eq!(last_text, &BrainEvent::TextDelta(expected.into()), "{front:?}");
+        assert_eq!(events.last(), Some(&BrainEvent::Finished));
+        server.await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn compatible_effort_and_heartbeat_before_usage_and_null_delta_message() {
     for adapter in ["openai-compat", "cerebras"] {
