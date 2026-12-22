@@ -374,6 +374,11 @@ const PAGE_WINDOW: usize = 20_000;
 /// Local patch: links listed after the page text, so the model can follow
 /// the one that leads to what it needs.
 const PAGE_LINKS: usize = 80;
+/// Local patch: bounds on the work one page can cause: bytes fetched, links
+/// examined, and the bytes of one link's label.
+const PAGE_BYTES: usize = 8 * 1024 * 1024;
+const PAGE_ANCHORS: usize = 20_000;
+const LINK_BODY: usize = 2_000;
 
 async fn read_url(target: &str) -> Result<(bool, String), ControlError> {
     // Local patch: "URL @N" reads on from character N of the page text.
@@ -397,10 +402,22 @@ async fn read_url(target: &str) -> Result<(bool, String), ControlError> {
         .await
         .map_err(|err| DesktopError::Backend(format!("fetch failed: {err}")))?;
     let ok = response.status().is_success();
-    let body = response
-        .text()
+    // Local patch: a page is read up to a fixed size, so a huge or endless
+    // response cannot fill memory.
+    let mut response = response;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|err| DesktopError::Backend(format!("fetch failed: {err}")))?;
+        .map_err(|err| DesktopError::Backend(format!("fetch failed: {err}")))?
+    {
+        let room = PAGE_BYTES - bytes.len();
+        bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        if bytes.len() >= PAGE_BYTES {
+            break;
+        }
+    }
+    let body = String::from_utf8_lossy(&bytes).into_owned();
     Ok((ok, page_reading(&base, &body, from)))
 }
 
@@ -467,15 +484,25 @@ fn page_links(
     let lower = html.to_ascii_lowercase();
     let mut seen = std::collections::HashSet::new();
     let mut links = Vec::new();
-    for &(open, at) in anchors {
+    for (index, &(open, at)) in anchors.iter().enumerate().take(PAGE_ANCHORS) {
         if links.len() >= PAGE_LINKS {
             break;
         }
         if !keep(at) {
             continue;
         }
-        let Some(close) = lower[open..].find('>').map(|n| open + n) else { continue };
-        let end = lower[close..].find("</a").map_or(close, |n| close + n);
+        // Local patch: a link's tag and label end at the next link or a
+        // fixed length, so each link costs a bounded scan even on a page
+        // of unclosed links.
+        let mut limit = (open + LINK_BODY).min(html.len());
+        if let Some(&(next, _)) = anchors.get(index + 1) {
+            limit = limit.min(next);
+        }
+        while !html.is_char_boundary(limit) {
+            limit -= 1;
+        }
+        let Some(close) = lower[open..limit].find('>').map(|n| open + n) else { continue };
+        let end = lower[close..limit].find("</a").map_or(limit, |n| close + n);
         let tag = &html[open..close];
         let Some(href) = attribute(tag, "href") else { continue };
         if href.starts_with('#') || href.starts_with("javascript:") || href.starts_with("mailto:") {
@@ -643,6 +670,19 @@ mod page_tests {
         assert!(last.contains("Entry 399 -> https://example.org/item/399"));
         assert!(!last.contains("https://example.org/item/0\n"));
         assert!(!last.contains("Entry 0 ->"));
+    }
+
+    /// Local patch: a page of unclosed links costs a bounded scan per link.
+    #[test]
+    fn unclosed_links_are_bounded_by_the_next_link() {
+        let html: String = (0..30_000).map(|n| format!("<a href=\"/p{n}\">item {n} ")).collect();
+        let base = Url::parse("https://example.com/").unwrap();
+        let (_, anchors) = html_text_marked(&html);
+        let started = std::time::Instant::now();
+        let links = page_links(&base, &html, &anchors, |_| true);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(links.len(), PAGE_LINKS);
+        assert_eq!(links[1].0, "item 1");
     }
 
     #[test]
