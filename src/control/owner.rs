@@ -883,6 +883,7 @@ impl Owner {
             OverlayEvent::StopClicked => {
                 // Local patch: Stop ends the task and keeps the app listening
                 // (it ends a live-caption job too, but never stops listening).
+                tracing::warn!("Stop cause: Stop clicked on the pill");
                 self.interpreting = false;
                 let next = if self.speech.is_some() { Listening } else { Ready };
                 let microphone = self.speech.take();
@@ -994,6 +995,7 @@ impl Owner {
         }
         if double_option {
             if matches!(self.status.state, Running | Reviewing) {
+                tracing::warn!("Stop cause: Option pressed twice");
                 let next = if self.speech.is_some() { Listening } else { Ready };
                 let microphone = self.speech.take();
                 if self.interrupt(next).await.is_ok() {

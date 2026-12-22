@@ -6693,6 +6693,103 @@ async fn room_dialogue_during_a_task_stays_out_but_a_correction_gets_through() {
     control.stop().await.unwrap();
 }
 
+/// Local patch: room speech heard while a typed task's first model request
+/// is still out, and judged not for Dive, never ends, cancels or replaces
+/// that request: the model's reply still arrives and the task ends on it.
+/// Checked with and without a prewarmed model connection (memory on), and
+/// with the speech starting before or after the typed command.
+#[tokio::test]
+async fn ignored_speech_before_the_first_model_reply_keeps_the_typed_task() {
+    for memory in [false, true] {
+        for early in [false, true] {
+            typed_task_with_room_speech(memory, early).await;
+        }
+    }
+}
+
+async fn typed_task_with_room_speech(memory: bool, early: bool) {
+    use fountaindive::models::SpeechEvent::*;
+    let recorder = Recorder::listening(false);
+    let io = &recorder.io;
+    let mut config = ControlConfig {
+        wake_enabled: true,
+        wake_words: vec!["Dive".into()],
+        ..config()
+    };
+    config.memory.enabled = memory;
+    let control = start_control(
+        config,
+        io.clone(),
+        recorder.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            decider: Arc::new(NoopDecider),
+            speech: recorder.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    let mut events = control.events().await.unwrap();
+    if early {
+        recorder.recognition.push(Ok(SpeechStarted));
+        recorder.recognition.push(Ok(Partial("which fortunate".into())));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    control
+        .command("search the web for CS courses and write a note".into())
+        .await
+        .unwrap();
+    if early {
+        recorder
+            .recognition
+            .push(Ok(Final(" which fortunate is #drop #offtask\n".into())));
+        recorder.recognition.push(Ok(SpeechEnded));
+    }
+    until_inputs(io, 2).await;
+    let (ctx, brain) = io.brains.lock().unwrap().last().unwrap().clone();
+    // The model has not answered yet; a video in the room speaks.
+    if !early {
+        recorder.recognition.push(Ok(SpeechStarted));
+        recorder
+            .recognition
+            .push(Ok(Final(" which fortunate is #drop #offtask\n".into())));
+        recorder.recognition.push(Ok(SpeechEnded));
+    }
+    // The scripted request check answers after about 300 ms.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        !spoken(io).iter().any(|text| text.contains("fortunate")),
+        "{:?}",
+        spoken(io)
+    );
+    assert!(!ctx.cancellation_token.is_cancelled(), "the model request was cancelled");
+    assert_eq!(io.brains.lock().unwrap().len(), 1, "the model request was replaced");
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+    // The first reply arrives and ends the task as usual.
+    brain
+        .unbounded_send(BrainEvent::TextDelta("Here are the courses.".into()))
+        .unwrap();
+    brain.unbounded_send(BrainEvent::Finished).unwrap();
+    let reply = timeout(Duration::from_secs(2), async {
+        let mut text = String::new();
+        loop {
+            match events.recv().await.unwrap() {
+                SessionEvent::Text(delta) => text.push_str(&delta),
+                SessionEvent::State(SessionState::Listening) if !text.is_empty() => break text,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the task never replied");
+    assert!(reply.contains("Here are the courses."), "{reply}");
+    control.stop().await.unwrap();
+}
+
 /// Local patch: words are never lost for arriving at the wrong moment: when
 /// they began during the previous task, when another command took over while
 /// they were said, or when the model finished just after they were passed on.

@@ -2007,6 +2007,7 @@ impl Owner {
                     let _ = self.interrupt(Paused).await;
                 }
                 StopWord::Stop => {
+                    tracing::warn!("Stop cause: the user typed stop");
                     let microphone = self.speech.take();
                     if self.interrupt(Listening).await.is_ok() {
                         self.speech = microphone;
@@ -3514,6 +3515,12 @@ impl Owner {
                     )));
                     let _ = self.interrupt(Paused).await;
                 } else {
+                    // Local patch: name the cause in the log; a stop used to
+                    // leave no trace.
+                    tracing::warn!(
+                        partial = matches!(speech, SpeechEvent::Partial(_)),
+                        "Stop cause: heard a stop word"
+                    );
                     let microphone = self.speech.take();
                     if self.interrupt(Listening).await.is_ok() {
                         self.speech = microphone;
