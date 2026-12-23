@@ -4,6 +4,9 @@ All notable changes to FountainDive. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+### Changed
+- The cloud above the pill is now cut from the app icon, so its glow, rim, pointer and shadows match the logo. It used to be a simplified drawing with a different gradient, a smaller pointer and no depth.
+
 ## [0.5.1] - 2026-12-23
 
 ### Changed

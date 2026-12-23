@@ -452,76 +452,20 @@ pub(super) fn draw_buffer(
     });
 }
 
-/// Local patch: the FountainDive mark drawn as vectors: a soft six-lobed
-/// cloud in lavender to violet with a light rim, and a dark tail-less pointer.
-fn cloud_mark(p: &mut Pixmap, cx: f32, cy: f32, side: f32) {
-    let r = side / 2.;
-    let lobe = r * 0.42;
-    let ring = r - lobe - r * 0.04;
-    let mut shape = PathBuilder::new();
-    shape.push_circle(cx, cy, ring + lobe * 0.35);
-    for i in 0..6 {
-        let a = std::f32::consts::TAU * i as f32 / 6. - std::f32::consts::FRAC_PI_2;
-        shape.push_circle(cx + ring * a.cos(), cy + ring * a.sin(), lobe);
-    }
-    let Some(shape) = shape.finish() else { return };
-    // Soft shadow, light rim, then the body.
-    let mut shadow = Paint::default();
-    shadow.set_color_rgba8(40, 10, 90, 70);
-    shadow.anti_alias = true;
-    p.fill_path(&shape, &shadow, FillRule::Winding, Transform::from_translate(0., r * 0.06), None);
-    // A light rim: the same outline slightly larger, under the body.
-    let mut rim = Paint::default();
-    rim.set_color_rgba8(250, 246, 255, 210);
-    rim.anti_alias = true;
-    let grow = 1.05;
-    p.fill_path(
-        &shape,
-        &rim,
-        FillRule::Winding,
-        Transform::from_row(grow, 0., 0., grow, cx * (1. - grow), cy * (1. - grow)),
+/// Local patch: the FountainDive mark: the cloud and pointer cut from the app
+/// icon itself, so its glow, rim and shadows are the icon's. `side` is the
+/// cloud's height; the art adds a margin for the shadow under it.
+fn cloud_mark(p: &mut Pixmap, cx: f32, side: f32) {
+    let size = (side * 656. / 606.).round() as u32;
+    let Some(art) = logo(size) else { return };
+    p.draw_pixmap(
+        (cx - size as f32 / 2.).round() as i32,
+        0,
+        art.as_ref().as_ref(),
+        &tiny_skia::PixmapPaint::default(),
+        Transform::identity(),
         None,
     );
-    let mut body = Paint::default();
-    body.anti_alias = true;
-    if let Some(shader) = tiny_skia::RadialGradient::new(
-        tiny_skia::Point::from_xy(cx - r * 0.25, cy - r * 0.35),
-        0.,
-        tiny_skia::Point::from_xy(cx, cy),
-        r * 1.1,
-        vec![
-            tiny_skia::GradientStop::new(0.0, tiny_skia::Color::from_rgba8(243, 238, 255, 255)),
-            tiny_skia::GradientStop::new(0.55, tiny_skia::Color::from_rgba8(196, 170, 252, 255)),
-            tiny_skia::GradientStop::new(1.0, tiny_skia::Color::from_rgba8(124, 58, 237, 255)),
-        ],
-        tiny_skia::SpreadMode::Pad,
-        Transform::identity(),
-    ) {
-        body.shader = shader;
-    }
-    p.fill_path(&shape, &body, FillRule::Winding, Transform::identity(), None);
-
-    // The pointer: a rounded, tail-less arrowhead pointing up and left.
-    let k = side * 0.30;
-    let (tx, ty) = (cx - k * 0.42, cy - k * 0.46);
-    let mut arrow = PathBuilder::new();
-    arrow.move_to(tx, ty);
-    arrow.line_to(tx + k * 0.95, ty + k * 0.38);
-    arrow.quad_to(tx + k * 0.42, ty + k * 0.47, tx + k * 0.38, ty + k * 0.95);
-    arrow.close();
-    if let Some(arrow) = arrow.finish() {
-        let mut ink = Paint::default();
-        ink.set_color_rgba8(26, 11, 46, 255);
-        ink.anti_alias = true;
-        p.fill_path(&arrow, &ink, FillRule::Winding, Transform::identity(), None);
-        p.stroke_path(
-            &arrow,
-            &ink,
-            &Stroke { width: k * 0.16, line_join: LineJoin::Round, ..Default::default() },
-            Transform::identity(),
-            None,
-        );
-    }
 }
 
 /// A small microphone glyph centred on `(cx, cy)`: capsule, cradle, stem.
@@ -546,26 +490,34 @@ fn mic(p: &mut Pixmap, cx: f32, cy: f32, s: f32, color: Color) {
     }
 }
 
-/// Local patch: the FountainDive logo, decoded once and cropped to its tile.
-fn logo() -> Option<&'static Pixmap> {
-    static LOGO: std::sync::OnceLock<Option<Pixmap>> = std::sync::OnceLock::new();
-    LOGO.get_or_init(|| {
-        let image = image::load_from_memory(include_bytes!("../../assets/fountaindive-icon.png")).ok()?;
-        let image = image.crop_imm(100, 100, 824, 824).resize_exact(
-            128,
-            128,
-            image::imageops::FilterType::Lanczos3,
-        );
-        let rgba = image.to_rgba8();
-        let mut pixmap = Pixmap::new(128, 128)?;
-        for (dst, src) in pixmap.pixels_mut().iter_mut().zip(rgba.pixels()) {
-            let [r, g, b, a] = src.0;
-            let pre = |c: u8| ((c as u16 * a as u16 + 127) / 255) as u8;
-            *dst = tiny_skia::PremultipliedColorU8::from_rgba(pre(r), pre(g), pre(b), a)?;
+/// Local patch: the cloud from the app icon, scaled once per size (displays
+/// differ in scale).
+fn logo(size: u32) -> Option<std::sync::Arc<Pixmap>> {
+    static SIZES: std::sync::Mutex<Vec<(u32, std::sync::Arc<Pixmap>)>> =
+        std::sync::Mutex::new(Vec::new());
+    let mut sizes = SIZES.lock().ok()?;
+    if let Some((_, art)) = sizes.iter().find(|(s, _)| *s == size) {
+        return Some(art.clone());
+    }
+    let mut pixmap = Pixmap::new(size, size)?;
+    let mut rgba = image::load_from_memory(include_bytes!("../../assets/fountaindive-cloud.png"))
+        .ok()?
+        .to_rgba8();
+    // Premultiplied before scaling, so clear pixels leave no dark fringe.
+    for px in rgba.pixels_mut() {
+        let a = u16::from(px.0[3]);
+        for c in &mut px.0[..3] {
+            *c = ((u16::from(*c) * a + 127) / 255) as u8;
         }
-        Some(pixmap)
-    })
-    .as_ref()
+    }
+    let rgba = image::imageops::resize(&rgba, size, size, image::imageops::FilterType::Triangle);
+    for (dst, src) in pixmap.pixels_mut().iter_mut().zip(rgba.pixels()) {
+        let [r, g, b, a] = src.0;
+        *dst = tiny_skia::PremultipliedColorU8::from_rgba(r.min(a), g.min(a), b.min(a), a)?;
+    }
+    let art = std::sync::Arc::new(pixmap);
+    sizes.push((size, art.clone()));
+    Some(art)
 }
 
 impl Renderer {
@@ -1369,7 +1321,7 @@ impl Renderer {
             if layout.top > 0 {
                 let side = layout.top as f32 + 16. * s;
                 let mid = p.width() as f32 / 2.;
-                cloud_mark(&mut p, mid, side / 2., side);
+                cloud_mark(&mut p, mid, side);
             }
             if *state != PillState::Editing {
                 let label = if *state == PillState::Running && !command.trim().is_empty() {
@@ -2184,6 +2136,26 @@ the review if you want to prepare the slides.";
             shapes: vec![],
             pill,
         }
+    }
+
+    /// Local patch: the mark above the pill is the app icon's own cloud.
+    #[test]
+    fn the_mark_matches_the_app_icon() {
+        let icon = image::load_from_memory(include_bytes!("../../assets/fountaindive-icon.png"))
+            .unwrap()
+            .to_rgba8();
+        let art = logo(656).unwrap();
+        // Lobes, rim side, middle and the pointer, in icon pixels.
+        for (x, y) in [(512, 260), (300, 420), (720, 600), (512, 740), (600, 420), (480, 500)] {
+            let want = icon.get_pixel(x, y).0;
+            let got = art.pixel(x - 184, y - 196).unwrap();
+            assert_eq!(got.alpha(), 255, "({x}, {y})");
+            for (w, g) in want.iter().zip([got.red(), got.green(), got.blue()]) {
+                assert!(w.abs_diff(g) <= 8, "({x}, {y}): {want:?} against {got:?}");
+            }
+        }
+        // The icon's square tile is not part of the mark.
+        assert_eq!(art.pixel(2, 2).unwrap().alpha(), 0);
     }
 
     #[test]
