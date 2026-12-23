@@ -4,6 +4,8 @@ All notable changes to FountainDive. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-23
+
 ### Changed
 - An `action_block` can hold up to 20 steps (was 10). Filling a five-row table took 16 steps; the block was refused and the model sent it again in three parts, two extra model turns (about 4 s of a 59 s task).
 - A `wait` of 1 s or more ends early once the screen has changed since the screenshot the model last saw and then shown no change for 0.5 s over two looks (at most eight looks per wait). A screen that does not change, or never stops changing, still gets the whole wait. In one day's runs every wait was for a page to load: seven of 3 s and two of 3.5 s inside blocks, 28 s in all, three of them in one 86 s task.
